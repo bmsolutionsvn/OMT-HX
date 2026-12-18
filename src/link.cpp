@@ -115,6 +115,7 @@ struct Sender::Impl {
   omt_send_t* tx = nullptr;
   VideoFormat format;          // what the encoder was opened for
   bool encoderFullRange = true;  // the fill encoder's bitstream range
+  int encoderPercent = 100;
   bool vmxAlpha = false;       // with alpha: the GPU codes the fill alone and VMX codes alpha
   const void* gpuKey = nullptr;  // and the D3D11 frames context it takes pictures from, or null
   RetryGate gpuRefused;   // no GPU encoder took D3D11 pictures: they go through memory, retried after a delay
@@ -255,7 +256,8 @@ void Sender::Impl::openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gp
   // Preview receivers only: no encoder, so its GPU session is free at once. The next full receiver opens a new one,
   // which starts with a keyframe. ponytail: a full receiver that comes and goes costs an encoder open each time.
   const bool unwanted = fullUnwanted();
-  if (encoder && fmt == format && sep == vmxAlpha && key == gpuKey && encoderFullRange == fullRange && !unwanted) return;
+  if (encoder && fmt == format && sep == vmxAlpha && key == gpuKey && encoderFullRange == fullRange &&
+      encoderPercent == governor.percent() && !unwanted) return;
   encoder.reset();  // the old session closes first: a GPU runs only a few at a time
   alphaEncoder.reset();
   stamps.clear();  // the new encoder owes nothing the old one held
@@ -273,6 +275,7 @@ void Sender::Impl::openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gp
   format = fmt;
   gpuKey = key;
   encoderFullRange = fullRange;
+  encoderPercent = governor.percent();
   policy = KeyframePolicy();  // a new encoder starts with a keyframe
 }
 
@@ -378,7 +381,8 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
     lastExplicitJoinMs = nowMs;
     countJoinDueMs = -1;
   }
-  if (joined.exchange(false) && nowMs - lastExplicitJoinMs > kCountJoinDelayMs) countJoinDueMs = nowMs + kCountJoinDelayMs;
+  if (joined.exchange(false) && countJoinDueMs < 0 && nowMs - lastExplicitJoinMs > kCountJoinDelayMs)
+    countJoinDueMs = nowMs + kCountJoinDelayMs;
   if (countJoinDueMs >= 0 && nowMs >= countJoinDueMs) {
     asked.full.join = asked.preview.join = true;
     countJoinDueMs = -1;
@@ -639,7 +643,7 @@ void Sender::Impl::sendFullGpu(const VideoFrame& frame) {
   const size_t w = static_cast<size_t>(fmt.width), h = static_cast<size_t>(fmt.height);
   const std::vector<uint8_t>* alpha = fmt.alpha ? frame.gpu->alpha.get() : nullptr;
   if (!downloadNv12(frame.gpu->frame, picture)) throw std::runtime_error("cannot copy the picture from video memory");
-  unpackUyvy(fmt, picture, gpuUyva, alpha ? alpha->data() : nullptr);
+  unpackUyvyFullRange(fmt, picture, gpuCopy, gpuUyva, alpha ? alpha->data() : nullptr);
   const uint8_t* p = gpuUyva.data();
   sendFullUyvy(fmt, p, fmt.width * 2, fmt.alpha ? p + w * 2 * h : nullptr, fmt.width, frame.premultiplied,
                frame.timestamp);
@@ -795,6 +799,17 @@ void Sender::sendVideo(const VideoFrame& frame) {
     else d_->sendFullGpu(frame);
     return;
   }
+  if (frame.nv12Y && frame.nv12UV) {
+    if (d_->mode == Mode::Full && frame.fullRange) {  // VMX only takes limited-range NV12
+      if (d_->skipVideo()) return;
+      copyNv12(fmt, frame.nv12Y, fmt.width, frame.nv12UV, fmt.width, true, d_->picture);
+      unpackUyvy(fmt, d_->picture, d_->uyva, nullptr);
+      d_->sendFullUyvy(fmt, d_->uyva.data(), fmt.width * 2, nullptr, 0, false, frame.timestamp);
+    } else {
+      sendVideoNv12(fmt, frame.nv12Y, fmt.width, frame.nv12UV, fmt.width, frame.fullRange, frame.timestamp);
+    }
+    return;
+  }
   if (!frame.uyvy.empty()) {
     if (frame.uyvy.size() < w * h * (fmt.alpha ? 3 : 2)) throw std::invalid_argument("uyvy is smaller than its format");
     const uint8_t* p = frame.uyvy.data();
@@ -813,7 +828,12 @@ void Sender::sendCoded(const CodedFrame& c) {
   if (d_->skipVideo()) return;
   // Coded after pictures: the receiver's decoder has been on this sender's own stream, so the source stream has
   // to restart with a keyframe. Asked of the source at once; a fresh relay's first coded frame asks too.
-  if (!d_->lastFrameCoded) d_->forward = true;
+  if (!d_->lastFrameCoded) {
+    d_->previewEncoder.reset();
+    d_->previewStamps.clear();
+    d_->setPreviewRunning(false);  // coded frames have no separate preview
+    d_->forward = true;
+  }
   d_->lastFrameCoded = true;
   OMTMediaFrame f = videoHeader(c.format, c.timestamp);
   f.Flags = static_cast<OMTVideoFlags>(c.flags);
@@ -987,7 +1007,7 @@ struct Receiver::Impl {
   bool haveLast = false;
   int64_t lastTimestamp = 0;
   std::atomic<bool> currentPreview{false};  // the stream requested, even before its first frame arrives
-  std::atomic<bool> joinSent{false};  // only the first ask of a stream session is a join
+  std::atomic<bool> joinSent{false};  // after the first keyframe every request is for loss
   bool lastPreview = false;  // the last frame came from a preview stream
   bool haveSeq = false;  // the source numbers its frames (this version on); older ones are judged by timestamp
   uint64_t lastSeq = 0;
@@ -1057,6 +1077,7 @@ struct Receiver::Impl {
   void ask() {
     const auto now = Clock::now();
     if (now - lastAsk < std::chrono::milliseconds(200)) return;
+    askPending = false;
     lastAsk = now;
     std::string request = keyframeRequest(currentPreview, !joinSent);
     OMTMediaFrame m = {};
@@ -1112,6 +1133,7 @@ struct Receiver::Impl {
       discard();
       return false;
     }
+    if (waiting) joinSent = true;
     return true;
   }
 };
@@ -1154,7 +1176,7 @@ bool Receiver::receiveOne(VideoFrame& out, int timeoutMs, Clock::time_point dead
   out.nv12Y = out.nv12UV = nullptr;  // set below only for an Nv12 receiver, and only for this call
   out.fullRange = true;              // only a Gpu picture can hold limited-range values
   const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - d_->start).count();
-  if (d_->askPending.exchange(false)) d_->ask();
+  if (d_->askPending) d_->ask();
   // A copy left over from the last call goes out as soon as it is done, unless the next frame comes first (then
   // the copies overlap, as a 4K stream needs on a GTX 1650). Waiting for the next frame instead kept a receiver
   // that once missed the half-frame wait a frame behind: 1080p60 at 25 ms against 15.
@@ -1382,7 +1404,8 @@ bool Receiver::receiveOne(VideoFrame& out, int timeoutMs, Clock::time_point dead
   out.fullRange = gpu ? isFullRange(picture->frame) : true;
   out.gpu = std::move(picture);
   out.format = fmt;
-  out.premultiplied = fmt.alpha;
+  if (d_->pixels == PixelFormat::Nv12) out.format.alpha = false;
+  out.premultiplied = out.format.alpha;
   out.timestamp = timestamp;
   std::lock_guard lock(d_->statsMutex);
   d_->stats.mode = Mode::Hx;
@@ -1396,7 +1419,7 @@ bool Receiver::receiveOne(VideoFrame& out, int timeoutMs, Clock::time_point dead
 
 bool Receiver::receiveCoded(CodedFrame& out, int timeoutMs) {
   if (d_->pixels != PixelFormat::Coded) return false;
-  if (d_->askPending.exchange(false)) d_->ask();
+  if (d_->askPending) d_->ask();
   const OMTMediaFrame* f = omt_receive(d_->rx, OMTFrameType_Video, timeoutMs);
   if (!f || !f->CompressedData || f->CompressedLength <= 0 || f->Width <= 0 || f->Height <= 0) return false;
   const std::span<const uint8_t> data(static_cast<const uint8_t*>(f->CompressedData),

@@ -571,6 +571,32 @@ TEST_CASE("an NV12 receiver drops a frame whose header lies about its size") {
   REQUIRE(out.nv12Y != nullptr);
 }
 
+TEST_CASE("an NV12 receiver relays only the fill of an HX picture with alpha") {
+  if (!hardware(Codec::Hevc)) return;
+  const VideoFormat f{640, 360, 60, 1, true};
+  const std::vector<uint8_t> white(640 * 360 * 4, 255);
+  Sender source("omthx-test-nv12-alpha", Mode::Hx, Quality::Medium);
+  Receiver receiver(source.address(), PixelFormat::Nv12);
+  for (Mode mode : {Mode::Hx, Mode::Full}) {
+    Sender relay("omthx-test-nv12-relay", mode, Quality::Medium);
+    Receiver sink(relay.address(), PixelFormat::Nv12);
+    VideoFrame frame, out;
+    bool got = false;
+    const auto until = Clock::now() + std::chrono::seconds(10);
+    for (int i = 0; Clock::now() < until && !got; ++i) {
+      source.sendVideo(f, white, true, 1'000'000 + i * kFrame);
+      if (!receiver.receiveVideo(frame, 16)) continue;
+      CHECK_FALSE(frame.format.alpha);
+      CHECK_FALSE(frame.premultiplied);
+      relay.sendVideo(frame);
+      got = sink.receiveVideo(out, 16);
+    }
+    REQUIRE(got);
+    REQUIRE(out.nv12Y != nullptr);
+    CHECK(out.nv12Y[180 * 640 + 320] > 245);
+  }
+}
+
 TEST_CASE("an NV12 receiver of a plain OMT source gets full-range NV12 planes") {
   const VideoFormat f{640, 360, 60, 1, false};
   Sender sender("omthx-test-nv12-full-in", Mode::Full, Quality::Medium);
