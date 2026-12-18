@@ -933,6 +933,7 @@ struct Receiver::Impl {
   bool waiting = true;  // Hx: discard until a keyframe
   bool haveLast = false;
   int64_t lastTimestamp = 0;
+  std::atomic<bool> currentPreview{false};  // the stream requested, even before its first frame arrives
   bool lastPreview = false;  // the last frame came from a preview stream
   bool haveSeq = false;  // the source numbers its frames (this version on); older ones are judged by timestamp
   uint64_t lastSeq = 0;
@@ -1003,10 +1004,11 @@ struct Receiver::Impl {
     const auto now = Clock::now();
     if (now - lastAsk < std::chrono::milliseconds(200)) return;
     lastAsk = now;
+    std::string request = keyframeRequest(currentPreview, false);
     OMTMediaFrame m = {};
     m.Type = OMTFrameType_Metadata;
-    m.Data = const_cast<char*>(kKeyframeRequest);
-    m.DataLength = sizeof(kKeyframeRequest);
+    m.Data = request.data();
+    m.DataLength = static_cast<int>(request.size() + 1);
     omt_receive_send(rx, &m);
   }
 
@@ -1060,6 +1062,7 @@ struct Receiver::Impl {
 
 Receiver::Receiver(const std::string& address, PixelFormat pixels, bool preview) : d_(std::make_unique<Impl>()) {
   d_->pixels = pixels;
+  d_->currentPreview = pixels != PixelFormat::Coded && preview;
   // Nv12 packs a plain OMT source's UYVY, which is already YUV, rather than converting BGRA back.
   const bool uyvy = pixels == PixelFormat::Uyvy || pixels == PixelFormat::Gpu || pixels == PixelFormat::Nv12;
   d_->rx = omt_receive_create(
@@ -1396,6 +1399,7 @@ bool Receiver::receiveAudio(AudioFrame& out, int timeoutMs) {
 void Receiver::setPreview(bool preview) {
   if (d_->pixels == PixelFormat::Coded) return;
   omt_receive_setflags(d_->rx, preview ? OMTReceiveFlags_Preview : OMTReceiveFlags_None);
+  d_->currentPreview = preview;
   d_->askPending = true;  // the other stream's first frame may not be a keyframe
 }
 

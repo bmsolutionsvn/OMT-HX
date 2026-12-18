@@ -143,6 +143,30 @@ std::string_view parseEncoder(std::string_view m) {
   return m.substr(start, end - start);
 }
 
+std::string keyframeRequest(bool preview, bool join) {
+  std::string m = "<OMTHX Keyframe=\"true\"";  // older senders recognise this prefix
+  m += preview ? " Stream=\"preview\"" : " Stream=\"full\"";
+  m += join ? " Reason=\"join\" />" : " Reason=\"loss\" />";
+  return m;
+}
+
+bool parseKeyframeRequest(std::string_view m, KeyframeAsk& out) {
+  const size_t element = m.find("<OMTHX Keyframe=\"true\"");
+  if (element == std::string_view::npos) return false;
+  const size_t end = m.find("/>", element);
+  if (end == std::string_view::npos) return false;
+  const std::string_view tag = m.substr(element, end - element);
+  if (tag.find(" Stream=\"") == std::string_view::npos) {
+    out = {true, true, false};
+    return true;
+  }
+  const bool full = tag.find(" Stream=\"full\"") != std::string_view::npos;
+  const bool preview = tag.find(" Stream=\"preview\"") != std::string_view::npos;
+  if (full == preview) return false;
+  out = {full, preview, tag.find(" Reason=\"join\"") != std::string_view::npos};
+  return true;
+}
+
 bool KeyframePolicy::next(int64_t nowMs, uint64_t dropped, bool requested, bool urgent, bool join) {
   if (dropped > dropped_ || requested) {
     if (nowMs - troubleMs_ >= kQuietMs) gapMs_ = kMinGapMs;  // the first trouble after a quiet spell

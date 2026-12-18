@@ -234,6 +234,38 @@ TEST_CASE("the sender's encoder rides in the metadata for a receiver to show") {
   CHECK(parseEncoder("<OMTHX Seq=\"7\" /><Other Enc=\"x\" />").empty());      // not the OMTHX element's
 }
 
+TEST_CASE("keyframe requests say which stream and why, and old ones mean both streams") {
+  KeyframeAsk ask;
+  for (bool preview : {false, true}) {
+    for (bool join : {false, true}) {
+      const std::string request = keyframeRequest(preview, join);
+      CHECK(request.starts_with("<OMTHX Keyframe"));
+      REQUIRE(parseKeyframeRequest(request, ask));
+      CHECK(ask.full == !preview);
+      CHECK(ask.preview == preview);
+      CHECK(ask.join == join);
+    }
+  }
+  CHECK(keyframeRequest(true, true) == "<OMTHX Keyframe=\"true\" Stream=\"preview\" Reason=\"join\" />");
+  CHECK(keyframeRequest(false, false) == "<OMTHX Keyframe=\"true\" Stream=\"full\" Reason=\"loss\" />");
+
+  REQUIRE(parseKeyframeRequest("<OMTHX Keyframe=\"true\" />", ask));
+  CHECK(ask.full);
+  CHECK(ask.preview);
+  CHECK_FALSE(ask.join);
+  REQUIRE(parseKeyframeRequest("<OMTHX Keyframe=\"true\" Stream=\"preview\" /><Other Reason=\"join\" />", ask));
+  CHECK_FALSE(ask.full);
+  CHECK(ask.preview);
+  CHECK_FALSE(ask.join);
+  REQUIRE(parseKeyframeRequest("<OMTHX Keyframe=\"true\" Reason=\"join\" />", ask));
+  CHECK(ask.full);
+  CHECK(ask.preview);
+  CHECK_FALSE(ask.join);
+  CHECK_FALSE(parseKeyframeRequest("<OMTHX Echo=\"5\" />", ask));
+  CHECK_FALSE(parseKeyframeRequest("<OMTHX Keyframe=\"false\" />", ask));
+  CHECK_FALSE(parseKeyframeRequest("<OMTHX Keyframe=\"true\"", ask));
+}
+
 TEST_CASE("copyNv12 drops row padding and stretches limited range to full") {
   const VideoFormat f{4, 2, 60, 1, false};
   const std::vector<uint8_t> y{16, 235, 126, 0, 9, 9, 16, 235, 126, 255, 9, 9};  // stride 6

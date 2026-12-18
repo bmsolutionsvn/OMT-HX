@@ -22,7 +22,6 @@ namespace omthx {
 
 inline constexpr int kCodecHevc = 0x43564548;  // 'HEVC' as OMT writes FourCCs
 inline constexpr int kCodecH264 = 0x34363248;  // 'H264'
-inline constexpr char kKeyframeRequest[] = "<OMTHX Keyframe=\"true\" />";
 // A receiver's reply naming a frame it handed to its app, by timestamp: <OMTHX Echo="123456" />. The sender times
 // the round trip on its own clock (SenderStats::roundTripMs).
 inline constexpr char kEchoTag[] = "<OMTHX Echo=\"";
@@ -62,6 +61,15 @@ bool isPreviewStream(std::string_view metadata);
 bool parseSeq(std::string_view metadata, uint64_t& out);  // false when the metadata carries no number
 AlphaPart parseAlpha(std::string_view metadata);           // nothing set for a frame without VMX alpha
 std::string_view parseEncoder(std::string_view metadata);  // empty when the source does not say
+
+// Older receivers name neither stream, so their requests count as loss on both.
+struct KeyframeAsk {
+  bool full = false;
+  bool preview = false;
+  bool join = false;
+};
+std::string keyframeRequest(bool preview, bool join);
+bool parseKeyframeRequest(std::string_view metadata, KeyframeAsk& out);
 
 // Decides when the sender must force a keyframe (spec section 8). Time is passed in, so it is testable.
 // Trouble (libomt dropped a frame for a slow receiver, or a receiver asked after losing one) forces a keyframe once
