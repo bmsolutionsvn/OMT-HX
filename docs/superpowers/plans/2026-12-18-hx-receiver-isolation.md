@@ -82,6 +82,11 @@ speaking OMT's framing, which the C# harness already has.
 - [ ] **Step 2: Run** `scripts\test.ps1 -Filter "libomt: per-connection video drops and the preview flag"`.
   Expected: build error (unknown `omt_send_getvideoconnections`).
 - [ ] **Step 3: Implement** the libomtnet and libomt changes above.
+- [ ] **Step 3b (moved from Task 6, controller amendment):** the timer is gone, so the sender must set the flag now or
+  the existing preview tests fail. In `src/link.cpp` `Sender::Impl`: add `bool previewRunning = false;` and a helper
+  `void setPreviewRunning(bool on)` that calls `omt_send_setpreview(tx, on)` only when the value changes. Call it with
+  `true` after `sendPreview` sends a preview frame, and with `false` wherever `previewEncoder` is reset. (Task 6 adds
+  the keyframe on the true→false edge.)
 - [ ] **Step 4: Run** the same filter. Expected: PASS. Then `scripts\test.ps1 -Filter "*preview*"`: all PASS.
 - [ ] **Step 5: Extend the harness** (`tests/transport-backpressure/Program.cs`): after the stalled windows, read the
   per-connection snapshot and `Require` that the stalled connection's drops > 0 and the healthy connection's drops == 0,

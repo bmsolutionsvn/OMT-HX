@@ -56,13 +56,27 @@ static TcpClient ConnectStalled(int port, bool preview=false)
 void Run(bool slowFirst, bool slowPreview = false)
 {
     using var tx = new OMTSend("omthx-test-backpressure-" + (slowFirst ? "first" : "last"), OMTQuality.Default);
+    tx.PreviewRunning = slowPreview;
     var address = $"omt://127.0.0.1:{tx.Port}";
+    var rows = new OMTConnectionStats[2];
+    unsafe void Snapshot(int expected)
+    {
+        fixed (OMTConnectionStats* p = rows)
+            Require(tx.GetVideoConnections((IntPtr)p, rows.Length) == expected, "unexpected video connection count");
+    }
     int StalledCount() => slowPreview ? tx.PreviewConnections : tx.FullConnections;
     using var slow = slowFirst ? ConnectStalled(tx.Port, slowPreview) : null;
-    if (slowFirst) WaitFor(() => StalledCount() == 1, "first stalled socket did not subscribe");
+    // Identify the first subscriber while it is alone. Snapshot order need not match connection order.
+    if (slowFirst)
+    {
+        WaitFor(() => StalledCount() == 1, "first stalled socket did not subscribe");
+        Snapshot(1);
+    }
     using var healthy = new OMTReceive(address, OMTFrameType.Video, OMTPreferredVideoFormat.UYVYorBGRA,
         OMTReceiveFlags.CompressedOnly);
     WaitFor(() => tx.FullConnections == (slowFirst && !slowPreview ? 2 : 1), "healthy receiver did not subscribe");
+    if (!slowFirst) Snapshot(1);
+    long firstId = rows[0].Id;
     var payload = new byte[Size];
     var pinned = GCHandle.Alloc(payload, GCHandleType.Pinned);
     try
@@ -132,6 +146,16 @@ void Run(bool slowFirst, bool slowPreview = false)
             Require(healthyCount >= 27, "healthy receiver stalled during backpressure");
         }
         Require(reducedFanout >= WindowFrames, "real socket did not exert enough send-side pressure");
+        Snapshot(2);
+        int first = rows[0].Id == firstId ? 0 : 1;
+        Require(rows[first].Id == firstId && rows[1 - first].Id != firstId, "expected one row for the first subscriber");
+        int stalledIndex = slowFirst ? first : 1 - first;
+        var stalled = rows[stalledIndex];
+        var reading = rows[1 - stalledIndex];
+        Console.WriteLine($"slowFirst={slowFirst}, slowPreview={slowPreview}: stalled drops={stalled.FramesDropped}, healthy drops={reading.FramesDropped}");
+        Require(stalled.Preview == (slowPreview ? 1 : 0) && reading.Preview == 0, "wrong video connection class");
+        Require(stalled.FramesDropped > 0, "stalled connection did not report drops");
+        Require(reading.FramesDropped == 0, "healthy connection reported drops");
         var drops = tx.GetVideoStatistics().FramesDropped;
         Console.WriteLine($"slowFirst={slowFirst}, slowPreview={slowPreview}: sender visible drops={drops}, one-channel bytes={acceptedOne}");
         Require(slowFirst ? drops > 0 : drops == 0, "sender statistics no longer describe just the first channel");
@@ -143,6 +167,15 @@ void Run(bool slowFirst, bool slowPreview = false)
         WaitFor(() => tx.FullConnections == (slowPreview ? 1 : 2) &&
             (!slowPreview || tx.PreviewConnections == 1), "returning receiver did not subscribe");
         Require(Pump(WindowFrames, out _, resumed) >= 27, "healthy receiver did not sustain recovery window");
+        if (slowPreview)
+        {
+            // With both receivers reading, the full frame goes to one, then to both as soon as preview stops.
+            frame.Timestamp += 10_000_000 / Fps;
+            Require(tx.Send(frame) == acceptedOne, "full frame reached the running preview stream");
+            tx.PreviewRunning = false;
+            frame.Timestamp += 10_000_000 / Fps;
+            Require(tx.Send(frame) == 2 * acceptedOne, "preview receiver did not fall back to the full stream");
+        }
     }
     finally
     {

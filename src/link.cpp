@@ -163,6 +163,12 @@ struct Sender::Impl {
   }
   // Preview: a second, smaller stream, coded only while a receiver asks for it (libomt routes the frames).
   std::unique_ptr<Encoder> previewEncoder;
+  bool previewRunning = false;
+  void setPreviewRunning(bool on) {
+    if (previewRunning == on) return;
+    omt_send_setpreview(tx, on);
+    previewRunning = on;
+  }
   VideoFormat previewSource;  // the format it was opened for
   RetryGate previewRefused;  // preview receivers get the full stream instead, until the path is retried after a delay
   KeyframePolicy previewPolicy;
@@ -306,6 +312,7 @@ bool Sender::Impl::skipVideo() {
       encoder.reset();
       alphaEncoder.reset();
       previewEncoder.reset();
+      setPreviewRunning(false);
       previewStamps.clear();
       break;
     case IdleGate::Step::Skip:
@@ -437,6 +444,7 @@ void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_
                                bool requested, bool urgent, const AVFrame* gpu, bool fullRange) {
   if (previewRefused.closed(nowMs) || previewReceivers <= 0) {
     previewEncoder.reset();  // frees its GPU session; the next preview receiver starts a new one, with a keyframe
+    setPreviewRunning(false);
     previewStamps.clear();
     return;
   }
@@ -446,6 +454,7 @@ void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_
     const void* key = frames ? frames->data : nullptr;
     if (previewEncoder && fmt == previewSource && key == previewKey && previewFullRange == fullRange) return;
     previewEncoder.reset();
+    setPreviewRunning(false);
     previewStamps.clear();
     previewEncoder = std::make_unique<Encoder>(codec, pf.width, pf.height, pf.fpsN, pf.fpsD,
                                                targetBitrate(pf, quality, codec), frames, fullRange);
@@ -469,6 +478,7 @@ void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_
         onGpu = false;
         gpuShrinker.reset();
         previewEncoder.reset();  // the next one starts with a keyframe
+        setPreviewRunning(false);
         fellBack("preview on the gpu", e.what());
       }
     }
@@ -497,10 +507,12 @@ void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_
       f.FrameMetadata = previewMeta.data();
       f.FrameMetadataLength = static_cast<int>(previewMeta.size() + 1);
       omt_send(tx, &f);
+      setPreviewRunning(true);
     }
     previewRefused.succeed();
   } catch (const std::exception& e) {
     previewEncoder.reset();
+    setPreviewRunning(false);
     previewStamps.clear();
     previewRefused.fail(nowMs);
     fellBack("preview", e.what());

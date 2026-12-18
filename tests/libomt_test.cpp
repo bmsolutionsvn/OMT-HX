@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include <libomt.h>
@@ -14,6 +15,22 @@ namespace {
 constexpr int kHevc = 0x43564548;
 constexpr int kH264 = 0x34363248;
 constexpr char kAsk[] = "<OMTHX Keyframe=\"true\" />";
+
+OMTMediaFrame hevcFrame(std::vector<uint8_t>& payload, int64_t timestamp) {
+  OMTMediaFrame f = {};
+  f.Type = OMTFrameType_Video;
+  f.Timestamp = timestamp;
+  f.Width = 1280;
+  f.Height = 720;
+  f.FrameRateN = 60;
+  f.FrameRateD = 1;
+  f.AspectRatio = 16.0f / 9.0f;
+  f.ColorSpace = OMTColorSpace_BT709;
+  f.Codec = static_cast<OMTCodec>(kHevc);
+  f.Data = payload.data();
+  f.DataLength = static_cast<int>(payload.size());
+  return f;
+}
 }  // namespace
 
 TEST_CASE("libomt: HEVC and H264 frames pass through and plain OMT still works") {
@@ -35,21 +52,11 @@ TEST_CASE("libomt: HEVC and H264 frames pass through and plain OMT still works")
   int64_t timestamp = 1;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (std::chrono::steady_clock::now() < deadline && !(hevc && h264 && plain && asked && tally)) {
-    OMTMediaFrame f = {};
-    f.Type = OMTFrameType_Video;
-    f.Timestamp = timestamp;
+    OMTMediaFrame f = hevcFrame(payload, timestamp);
     timestamp += 166667;
-    f.Width = 1280;
-    f.Height = 720;
-    f.FrameRateN = 60;
-    f.FrameRateD = 1;
-    f.AspectRatio = 16.0f / 9.0f;
-    f.ColorSpace = OMTColorSpace_BT709;
     if (!hevc || !h264) {  // first HEVC until it arrives, then H264 until it arrives
-      f.Codec = static_cast<OMTCodec>(hevc ? kH264 : kHevc);
+      if (hevc) f.Codec = static_cast<OMTCodec>(kH264);
       f.Flags = static_cast<OMTVideoFlags>(alphaFlags);
-      f.Data = payload.data();
-      f.DataLength = static_cast<int>(payload.size());
     } else {
       f.Codec = OMTCodec_UYVY;
       f.Stride = 1280 * 2;
@@ -93,6 +100,57 @@ TEST_CASE("libomt: HEVC and H264 frames pass through and plain OMT still works")
   CHECK(asked);  // a receiver's message reaches the sender
   CHECK(tally);
 }
+
+TEST_CASE("libomt: per-connection video drops and the preview flag") {
+  omt_send_t* tx = omt_send_create("omthx-test-connections", OMTQuality_Default);
+  REQUIRE(tx != nullptr);
+  char address[OMT_MAX_STRING_LENGTH] = {};
+  omt_send_getaddress(tx, address, sizeof(address));
+  auto receiver = [&](OMTReceiveFlags flags) {
+    return omt_receive_create(address, OMTFrameType_Video, OMTPreferredVideoFormat_UYVYorBGRA,
+                              static_cast<OMTReceiveFlags>(flags | OMTReceiveFlags_CompressedOnly));
+  };
+  omt_receive_t* full = receiver(OMTReceiveFlags_None);
+  omt_receive_t* preview = receiver(OMTReceiveFlags_Preview);
+  REQUIRE(full != nullptr);
+  REQUIRE(preview != nullptr);
+
+  OMTConnectionStats rows[4] = {};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (omt_send_getvideoconnections(tx, rows, 4) == 2 && rows[0].Preview + rows[1].Preview == 1) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE(omt_send_getvideoconnections(tx, rows, 4) == 2);
+  CHECK((rows[0].Preview == 1) != (rows[1].Preview == 1));
+  CHECK(rows[0].Id != rows[1].Id);
+  CHECK(rows[0].FramesDropped == 0);
+  CHECK(rows[1].FramesDropped == 0);
+
+  std::vector<uint8_t> payload(1000);
+  int64_t timestamp = 1;
+  auto sendFive = [&] {
+    int received = 0;
+    for (int i = 0; i < 5; ++i) {
+      OMTMediaFrame f = hevcFrame(payload, timestamp);
+      timestamp += 166667;
+      omt_send(tx, &f);
+      if (omt_receive(full, OMTFrameType_Video, 300)) ++received;
+    }
+    return received;
+  };
+  omt_send_setpreview(tx, 1);
+  CHECK(sendFive() == 5);
+  CHECK(omt_receive(preview, OMTFrameType_Video, 300) == nullptr);
+  omt_send_setpreview(tx, 0);
+  CHECK(sendFive() == 5);
+  CHECK(omt_receive(preview, OMTFrameType_Video, 300) != nullptr);
+
+  omt_receive_destroy(preview);
+  omt_receive_destroy(full);
+  omt_send_destroy(tx);
+}
+
 TEST_CASE("discover returns promptly") {
   const auto start = std::chrono::steady_clock::now();
   const auto names = omthx::discover();
