@@ -155,9 +155,8 @@ struct Sender::Impl {
   int receivers = 0;
   // Video receivers of the preview stream and of the full one, refreshed with `receivers`.
   std::atomic<int> previewReceivers{0}, fullReceivers{0};
-  // The count went up: a new receiver waits for its first keyframe, which no back-off may hold up.
-  // ponytail: a leave and a join inside one 100 ms refresh cancel out; that receiver's asks then wait on the
-  // back-off, 2 s at most. Upgrade path: count connections by address.
+  // Older receivers do not say they are joining. A rising count asks for a keyframe on both streams.
+  // ponytail: a leave and a join inside one 100 ms refresh cancel out for those receivers.
   std::atomic<bool> joined{false};
   // When the app handed this frame over, before any packing or encoding: the round trip covers the whole path.
   void noteSent(int64_t timestamp, Clock::time_point handedOver = Clock::now()) {
@@ -171,6 +170,7 @@ struct Sender::Impl {
     if (previewRunning == on) return;
     omt_send_setpreview(tx, on);
     previewRunning = on;
+    if (!on) appKeyframe = true;  // preview receivers now need a keyframe on the full stream
   }
   VideoFormat previewSource;  // the format it was opened for
   RetryGate previewRefused;  // preview receivers get the full stream instead, until the path is retried after a delay
@@ -192,7 +192,19 @@ struct Sender::Impl {
 
   // vmx: code alpha, when the format has it and VMX takes its size, with VMX rather than stacked under the fill.
   void openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gpuFrames = nullptr, bool fullRange = true);
-  bool askedForKeyframe();
+  struct StreamRequests {
+    bool loss = false;
+    bool join = false;
+    void add(bool joining) {
+      if (joining) join = true;
+      else loss = true;
+    }
+  };
+  struct Requests {
+    StreamRequests full, preview;
+    bool any() const { return full.loss || full.join || preview.loss || preview.join; }
+  };
+  Requests askedForKeyframe();
   // True while a full or preview video receiver is connected, refreshed at most every 100 ms.
   bool hasReceivers();
   // True when every video receiver takes the preview stream and it is coded: libomt then sends full HX frames to
@@ -208,7 +220,7 @@ struct Sender::Impl {
   void sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock::time_point t0, OMTMediaFrame& f,
                    const AVFrame* gpu = nullptr, bool fullRange = true);
   // The same picture to the preview stream, when a receiver wants it. Its failure never stops the full stream.
-  void sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, bool requested, bool urgent,
+  void sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, StreamRequests requests, bool urgent,
                    const AVFrame* gpu, bool fullRange);
   // The Hx send of a Gpu picture. The caller has gated the frame; t0 is when it was handed over, before any conversion.
   void sendGpu(const VideoFrame& frame, Clock::time_point t0);
@@ -258,13 +270,17 @@ void Sender::Impl::openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gp
   policy = KeyframePolicy();  // a new encoder starts with a keyframe
 }
 
-// True when a receiver of this source sent a keyframe request since the last call.
-bool Sender::Impl::askedForKeyframe() {
-  bool asked = false;
+// Keep joins separate from loss so a join never counts as trouble for the back-off.
+Sender::Impl::Requests Sender::Impl::askedForKeyframe() {
+  Requests asked;
   while (OMTMediaFrame* m = omt_send_receive(tx, 0)) {  // messages from receivers
     if (!m->Data || m->DataLength <= 0) continue;
     const std::string_view text(static_cast<const char*>(m->Data), static_cast<size_t>(m->DataLength));
-    if (text.find("<OMTHX Keyframe") != std::string_view::npos) asked = true;
+    KeyframeAsk ask;
+    if (parseKeyframeRequest(text, ask)) {
+      if (ask.full || (ask.preview && !previewRunning)) asked.full.add(ask.join);
+      if (ask.preview && previewRunning) asked.preview.add(ask.join);
+    }
     if (const size_t at = text.find(kEchoTag); at != std::string_view::npos) {
       const std::string_view digits = text.substr(at + sizeof(kEchoTag) - 1);
       int64_t ts = 0;
@@ -350,13 +366,14 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
     policy = KeyframePolicy();
     lastFrameCoded = false;
   }
-  const bool requested = askedForKeyframe();
-  const bool urgent = appKeyframe.exchange(false) | joined.exchange(false);  // not held up by the back-off
+  Requests asked = askedForKeyframe();
+  if (joined.exchange(false)) asked.full.join = asked.preview.join = true;
+  const bool urgent = appKeyframe.exchange(false);
   noteSent(timestamp, t0);  // t0: when sendVideo* was called, before the pack
   const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
   readCongestion(nowMs);
   if (!encoder) {  // preview receivers only (openEncoder): the full stream would go to nobody
-    sendPreview(fmt, timestamp, nowMs, requested, urgent, gpu, fullRange);
+    sendPreview(fmt, timestamp, nowMs, asked.preview, urgent, gpu, fullRange);
     return;
   }
   // A bitrate step reopens the encoder on the next frame, at the new bitrate and with a keyframe the slow receiver
@@ -368,10 +385,10 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
       std::lock_guard lock(statsMutex);
       stats.bitratePercent = governor.percent();
     }
-    sendPreview(fmt, timestamp, nowMs, requested, urgent, gpu, fullRange);
+    sendPreview(fmt, timestamp, nowMs, asked.preview, urgent, gpu, fullRange);
     return;
   }
-  const bool key = policy.next(nowMs, congestion.fullDropped(), requested, urgent);
+  const bool key = policy.next(nowMs, congestion.fullDropped(), asked.full.loss, urgent, asked.full.join);
 
   std::vector<Packet> packets;
   PendingAlpha alpha;
@@ -457,11 +474,11 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
     stats.keyframes += keyframes;
     stats.lastEncodeMs = encodeMs;
   }
-  sendPreview(fmt, timestamp, nowMs, requested, urgent, gpu, fullRange);
+  sendPreview(fmt, timestamp, nowMs, asked.preview, urgent, gpu, fullRange);
 }
 
-void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, bool requested, bool urgent,
-                               const AVFrame* gpu, bool fullRange) {
+void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, StreamRequests requests,
+                               bool urgent, const AVFrame* gpu, bool fullRange) {
   if (previewRefused.closed(nowMs) || previewReceivers <= 0) {
     previewEncoder.reset();  // frees its GPU session; the next preview receiver starts a new one, with a keyframe
     setPreviewRunning(false);
@@ -472,6 +489,8 @@ void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_
   const VideoFormat pf = previewFormat(fmt);
   // The preview encoder for this source, taking pictures from `frames` (null: from memory).
   auto open = [&](AVBufferRef* frames) {
+    // The test can refuse a running encoder too, while receivers are watching its preview.
+    if (envSet("OMTHX_TEST_PREVIEW_REFUSED")) throw std::runtime_error("OMTHX_TEST_PREVIEW_REFUSED is set");
     const void* key = frames ? frames->data : nullptr;
     if (previewEncoder && fmt == previewSource && key == previewKey && previewFullRange == fullRange) return;
     previewEncoder.reset();
@@ -492,7 +511,8 @@ void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_
         if (!gpuShrinker) gpuShrinker = std::make_unique<GpuShrinker>();
         gpuShrinker->shrink(gpu, fmt.width, fmt.height, pf.width, pf.height, smallGpu);
         open(smallGpu.frame->hw_frames_ctx);
-        packets = previewEncoder->encodeGpu(smallGpu.frame, previewPolicy.next(nowMs, dropped, requested, urgent));
+        const bool key = previewPolicy.next(nowMs, dropped, requests.loss, urgent, requests.join);
+        packets = previewEncoder->encodeGpu(smallGpu.frame, key);
         previewGpuRefused.succeed();
       } catch (const std::exception& e) {
         previewGpuRefused.fail(nowMs);  // the picture is copied whole and the GPU path is retried later
@@ -507,7 +527,8 @@ void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_
       open(nullptr);
       if (gpu && !downloadNv12(gpu, gpuCopy)) throw std::runtime_error("cannot copy the picture from video memory");
       shrinker.shrink(gpu ? gpuCopy : picture, fmt.width, fmt.height, pf.width, pf.height, small);
-      packets = previewEncoder->encode(small, previewPolicy.next(nowMs, dropped, requested, urgent));
+      const bool key = previewPolicy.next(nowMs, dropped, requests.loss, urgent, requests.join);
+      packets = previewEncoder->encode(small, key);
     }
     previewStamps.push_back(timestamp);
     const std::string encoderName = previewEncoder->name() + (onGpu ? " (d3d11)" : "");
@@ -794,7 +815,7 @@ void Sender::sendCoded(const CodedFrame& c) {
   // A keyframe request, or a frame libomt dropped for a slow receiver, is for this source's source to answer.
   const uint64_t before = d_->congestion.totalDropped();
   d_->readCongestion(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - d_->start).count());
-  if (d_->askedForKeyframe() || d_->congestion.totalDropped() > before) d_->forward = true;
+  if (d_->askedForKeyframe().any() || d_->congestion.totalDropped() > before) d_->forward = true;
   d_->noteSent(f.Timestamp);
   omt_send(d_->tx, &f);
   std::lock_guard lock(d_->statsMutex);
@@ -952,6 +973,7 @@ struct Receiver::Impl {
   bool haveLast = false;
   int64_t lastTimestamp = 0;
   std::atomic<bool> currentPreview{false};  // the stream requested, even before its first frame arrives
+  std::atomic<bool> joinSent{false};  // only the first ask of a stream session is a join
   bool lastPreview = false;  // the last frame came from a preview stream
   bool haveSeq = false;  // the source numbers its frames (this version on); older ones are judged by timestamp
   uint64_t lastSeq = 0;
@@ -1022,12 +1044,13 @@ struct Receiver::Impl {
     const auto now = Clock::now();
     if (now - lastAsk < std::chrono::milliseconds(200)) return;
     lastAsk = now;
-    std::string request = keyframeRequest(currentPreview, false);
+    std::string request = keyframeRequest(currentPreview, !joinSent);
     OMTMediaFrame m = {};
     m.Type = OMTFrameType_Metadata;
     m.Data = request.data();
     m.DataLength = static_cast<int>(request.size() + 1);
     omt_receive_send(rx, &m);
+    joinSent = true;
   }
 
   // Counts a discarded frame and asks for a keyframe.
@@ -1040,6 +1063,7 @@ struct Receiver::Impl {
   }
 
   void restartStream() {
+    joinSent = false;
     hx.restart();
     readback.clear();
     lookedBehind = false;
@@ -1418,6 +1442,7 @@ void Receiver::setPreview(bool preview) {
   if (d_->pixels == PixelFormat::Coded) return;
   omt_receive_setflags(d_->rx, preview ? OMTReceiveFlags_Preview : OMTReceiveFlags_None);
   d_->currentPreview = preview;
+  d_->joinSent = false;
   d_->askPending = true;  // the other stream's first frame may not be a keyframe
 }
 

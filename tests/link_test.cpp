@@ -246,6 +246,27 @@ TEST_CASE("a receiver that joins a running HX source gets a picture") {
   CHECK(frame.bgra[3] == 255);  // no alpha in this source
 }
 
+TEST_CASE("a receiver joining a busy HX source discards at most 6 frames") {
+  if (!hardware(Codec::Hevc)) return;
+  const VideoFormat f{1280, 720, 60, 1, false};
+  Sender sender("omthx-test-busy-join", Mode::Hx, Quality::Medium);
+  Pump pump(sender, f);
+  Receiver first(sender.address());
+  VideoFrame frame;
+  REQUIRE(receiveSome(first, frame, 60, 5) == 60);
+
+  // Join just after a keyframe, when the 200 ms gap would cost the new receiver the most pictures.
+  const auto before = sender.stats().keyframes;
+  sender.requestKeyframe();
+  const auto end = Clock::now() + std::chrono::seconds(1);
+  while (sender.stats().keyframes == before && Clock::now() < end) first.receiveVideo(frame, 10);
+  REQUIRE(sender.stats().keyframes > before);
+  Receiver second(sender.address());
+  REQUIRE(receiveSome(second, frame, 30, 5) == 30);
+  MESSAGE("discarded at join: " << second.stats().framesDiscarded);
+  CHECK(second.stats().framesDiscarded <= 6);
+}
+
 TEST_CASE("a frame the app skips does not freeze the receiver") {
   if (!hardware(Codec::Hevc)) return;
   const VideoFormat f{640, 360, 60, 1, false};
@@ -713,6 +734,55 @@ TEST_CASE("an HX receiver switches between preview and full without reconnecting
   CHECK(until(f));
   rx.setPreview(true);
   CHECK(until(small));
+}
+
+TEST_CASE("preview receivers fall back to the full stream at once when preview stops") {
+  if (!hardware(Codec::Hevc)) return;
+  const VideoFormat f{1280, 720, 60, 1, false};
+  Sender sender("omthx-test-preview-refused", Mode::Hx, Quality::Medium);
+  Receiver full(sender.address());  // keep the full encoder running through the failure
+  Receiver preview(sender.address(), PixelFormat::Bgra, true);
+  std::vector<uint8_t> bgra;
+  VideoFrame frame;
+  int tick = 0;
+  auto send = [&] {
+    drawPattern(bgra, f.width, f.height, tick, false);
+    sender.sendVideo(f, bgra, false, 1'000'000 + tick++ * kFrame);
+  };
+  const auto warm = Clock::now() + std::chrono::seconds(5);
+  int small = 0;
+  while (Clock::now() < warm && small < 30) {
+    send();
+    if (preview.receiveVideo(frame, 16) && frame.format.width == 640) ++small;
+  }
+  REQUIRE(small == 30);
+  REQUIRE(frame.format == VideoFormat{640, 360, 60, 1, false});
+  REQUIRE(sender.stats().framesSent > 0);
+
+  // Refuse the next preview picture. The same receiver must now decode a full picture.
+#ifdef _WIN32
+  _putenv_s("OMTHX_TEST_PREVIEW_REFUSED", "1");
+#else
+  setenv("OMTHX_TEST_PREVIEW_REFUSED", "1", 1);
+#endif
+  const auto end = Clock::now() + std::chrono::milliseconds(300);
+  send();
+#ifdef _WIN32
+  _putenv_s("OMTHX_TEST_PREVIEW_REFUSED", "");
+#else
+  unsetenv("OMTHX_TEST_PREVIEW_REFUSED");
+#endif
+  bool got = false;
+  while (Clock::now() < end) {
+    if (preview.receiveVideo(frame, 16) && frame.format == f) {
+      got = true;
+      break;
+    }
+    send();
+  }
+  CHECK(sender.stats().lastFallback.find("OMTHX_TEST_PREVIEW_REFUSED") != std::string::npos);
+  CHECK(got);
+  CHECK(Clock::now() <= end);
 }
 
 TEST_CASE("a preview receiver of an HX source gets the small stream, beside a full receiver") {
