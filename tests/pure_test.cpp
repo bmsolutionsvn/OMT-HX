@@ -7,8 +7,48 @@
 #include <vector>
 
 #include "codec.h"
+#include "readback_wait.h"
 
 using namespace omthx;
+
+TEST_CASE("readback polling respects the call deadline and preserves a pending copy") {
+  using namespace std::chrono_literals;
+  const ReadbackClock::time_point start{};
+  auto now = start;
+  int attempts = 0;
+  int naps = 0;
+  const auto stillDrawing = [&] {
+    // A sentinel bounds the test on a regression, even if the wait policy is unbounded.
+    return ++attempts < 5 ? ReadbackPoll::Pending : ReadbackPoll::Failed;
+  };
+  auto clock = [&] { return now; };
+  auto nap = [&] { ++naps; now += 1ms; };
+
+  SUBCASE("no wait: ready is delivered, pending returns without sleeping") {
+    CHECK(pollReadback(start + 8ms, start, [] { return ReadbackPoll::Ready; }, clock, nap) == ReadbackPoll::Ready);
+    CHECK(pollReadback(start + 8ms, start, stillDrawing, clock, nap) == ReadbackPoll::Expired);
+    CHECK(attempts == 1);
+    CHECK(naps == 0);
+  }
+  SUBCASE("multiple copies or a draining read have no soft limit") {
+    CHECK(pollReadback(ReadbackClock::time_point::max(), start + 2ms, stillDrawing, clock, nap) ==
+          ReadbackPoll::Expired);
+    CHECK(attempts == 2);
+    CHECK(naps == 2);
+    CHECK(pollReadback(start + 8ms, start + 6ms, [] { return ReadbackPoll::Ready; }, clock, nap) ==
+          ReadbackPoll::Ready);
+  }
+  SUBCASE("one young copy can stop at the soft limit without failing the GPU") {
+    CHECK(pollReadback(start + 2ms, start + 10ms, stillDrawing, clock, nap) == ReadbackPoll::Pending);
+    CHECK(naps == 2);
+  }
+  SUBCASE("a device error does not become a timeout") {
+    CHECK(pollReadback(start + 8ms, start + 2ms, [] { return ReadbackPoll::Failed; }, clock, nap) ==
+          ReadbackPoll::Failed);
+    CHECK(naps == 0);
+  }
+}
+
 
 TEST_CASE("targetBitrate follows bits per pixel, quality, alpha and codec") {
   VideoFormat f{1920, 1080, 60, 1, false};

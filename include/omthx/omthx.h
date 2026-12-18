@@ -1,5 +1,6 @@
 #pragma once
 // OMT-HX: one sender and one receiver for plain OMT (VMX) and OMT-HX (HEVC or H.264 inside OMT).
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -257,7 +258,8 @@ class OMTHX_API Receiver {
   ReceiverStats stats();
 
  private:
-  bool receiveOne(VideoFrame& out, int timeoutMs);  // receiveVideo without the reply that times the round trip
+  // One call budget is reused across look-ahead and recursive catch-up.
+  bool receiveOne(VideoFrame& out, int timeoutMs, std::chrono::steady_clock::time_point deadline);
   struct Impl;
   std::unique_ptr<Impl> d_;
 };

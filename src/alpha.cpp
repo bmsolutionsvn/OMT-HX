@@ -37,17 +37,25 @@ void AlphaEncoder::encode(const uint8_t* plane, int stride, std::vector<uint8_t>
 AlphaDecoder::~AlphaDecoder() { VMX_Destroy(vmx_); }
 
 bool AlphaDecoder::decode(std::span<const uint8_t> data, int w, int h, std::vector<uint8_t>& out) {
-  if (data.empty() || data.size() > 0x7FFFFFFF) return false;
+  auto fail = [&] {
+    out.clear();  // never leave the last good (or a partially written) plane as the result
+    VMX_Destroy(vmx_);
+    vmx_ = nullptr;  // a failed load may have changed the codec state
+    width_ = height_ = 0;
+    return false;
+  };
+  if (data.empty() || data.size() > 0x7FFFFFFF) return fail();
   if (!vmx_ || w != width_ || h != height_) {
     VMX_Destroy(vmx_);
     vmx_ = VMX_Create(VMX_SIZE{w, h}, VMX_PROFILE_OMT_LQ, VMX_COLORSPACE_BT709);
     width_ = vmx_ ? w : 0;
     height_ = vmx_ ? h : 0;
-    if (!vmx_) return false;
+    if (!vmx_) return fail();
   }
-  if (VMX_LoadFrom(vmx_, const_cast<uint8_t*>(data.data()), static_cast<int>(data.size())) != VMX_ERR_OK) return false;
+  if (VMX_LoadFrom(vmx_, const_cast<uint8_t*>(data.data()), static_cast<int>(data.size())) != VMX_ERR_OK) return fail();
   out.resize(static_cast<size_t>(w) * h);
-  return VMX_DecodeY8(vmx_, out.data(), w) == VMX_ERR_OK;
+  if (VMX_DecodeY8(vmx_, out.data(), w) != VMX_ERR_OK) return fail();
+  return true;
 }
 
 }  // namespace omthx

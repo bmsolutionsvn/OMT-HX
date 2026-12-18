@@ -279,7 +279,7 @@ class AlphaDecoder {
   ~AlphaDecoder();
   AlphaDecoder(const AlphaDecoder&) = delete;
   AlphaDecoder& operator=(const AlphaDecoder&) = delete;
-  // False for data VMX cannot read at this size. `out` becomes the width * height plane.
+  // On success, out is the width * height plane. On failure, out is empty.
   bool decode(std::span<const uint8_t> data, int width, int height, std::vector<uint8_t>& out);
 
  private:
@@ -394,7 +394,8 @@ class GpuShrinker {
 // skipped: a picture whose copy finishes within half a frame goes out at once (a fast GPU: no added delay), one
 // that does not goes out with the next call (a slow GPU: one frame of delay, the copy overlapping the app's use
 // of the picture before).
-// take(wait = true) hands out the newest one, waiting for it: for when no newer picture is coming.
+// take(wait = true) can wait for the oldest in-flight picture beyond the half-frame budget.
+// Both modes stop polling by the supplied deadline and leave unfinished copies pending.
 // Windows only: elsewhere accepts is false.
 class Readback {
  public:
@@ -413,7 +414,8 @@ class Readback {
   // Throws std::runtime_error when the GPU refuses: no video processor for BGRA, or a failed copy.
   void push(const AVFrame* frame, const VideoFormat& format, int64_t timestamp, bool bgra,
             std::chrono::steady_clock::time_point started);
-  bool take(bool wait, Nv12& nv12, std::vector<uint8_t>& bgra, Picture& out);  // throws std::runtime_error
+  bool take(bool wait, std::chrono::steady_clock::time_point deadline, Nv12& nv12, std::vector<uint8_t>& bgra,
+            Picture& out);  // throws std::runtime_error on GPU failure
   bool pending() const;
   void clear();  // discard copies still queued when the source session changes
   void nap();  // about 200 us, for a caller polling take

@@ -402,6 +402,57 @@ TEST_CASE("a Gpu receiver says a limited-range picture's range, and download str
   }
 }
 
+TEST_CASE("an HX transcode preserves limited and full range across input changes") {
+  if (!hardware(Codec::Hevc) || !hardware(Codec::H264)) return;
+  bool preview = false;
+  SUBCASE("full stream") {}
+  SUBCASE("preview stream") { preview = true; }
+  const VideoFormat f{960, 540, 60, 1, false};
+  Sender relay("omthx-test-transcode-range-relay", Mode::Hx, Quality::Medium, Codec::H264);
+  Receiver sink(relay.address(), PixelFormat::Gpu, preview);
+  REQUIRE(waitForReceiver(relay));
+
+  for (int phase = 0; phase < 3; ++phase) {
+    const bool full = phase == 1;
+    CAPTURE(phase);
+    auto enc = openEncoder(Codec::Hevc, f, full);
+    REQUIRE(enc);
+    Sender source("omthx-test-transcode-range-source", Mode::Hx, Quality::Medium, Codec::Hevc);
+    Receiver input(source.address(), PixelFormat::Gpu);
+    REQUIRE(waitForReceiver(source));
+    CodedPump pump(source, *enc, f, flatPicture(f.width, f.height, 16, 235));
+    const int64_t epoch = (phase + 1) * 100'000'000LL;
+    const auto until = Clock::now() + std::chrono::seconds(10);
+    int sent = 0, checked = 0;
+    VideoFrame in, out;
+    while (Clock::now() < until && checked < 5) {
+      if (input.receiveVideo(in, 40) && in.gpu) {
+        REQUIRE(in.fullRange == full);
+        if (sent == 0)
+          MESSAGE("input decoded in video memory: " << in.gpu->inVideoMemory());
+        in.timestamp = epoch + sent++ * kFrame;
+        relay.sendVideo(in);
+      }
+      if (!sink.receiveVideo(out, 20) || out.timestamp < epoch) continue;
+      REQUIRE(out.gpu);
+      REQUIRE(out.format.width == (preview ? 640 : f.width));
+      CHECK(out.fullRange == full);
+      REQUIRE(download(out, PixelFormat::Bgra));
+      const int black = bgraGrey(out.bgra, out.format.width, out.format.height, false);
+      const int white = bgraGrey(out.bgra, out.format.width, out.format.height, true);
+      MESSAGE("phase " << phase << ", black " << black << ", white " << white);
+      CHECK(black >= (full ? 12 : 0));
+      CHECK(black <= (full ? 20 : 4));
+      CHECK(white >= (full ? 231 : 251));
+      CHECK(white <= (full ? 239 : 255));
+      ++checked;
+    }
+    if (!preview) MESSAGE("relay encoder: " << relay.stats().encoder);
+    REQUIRE(checked == 5);
+  }
+}
+
+
 TEST_CASE("the BGRA readback follows a stream that changes its range") {
   if (!hardware(Codec::Hevc)) return;
   const VideoFormat f{640, 360, 60, 1, false};
@@ -1870,4 +1921,64 @@ TEST_CASE("FrameDecoder restarts at a keyframe after a frame it cannot split") {
     CHECK_FALSE(decoder.decode(c, out));
   }
   CHECK(nonKey == 5);
+}
+
+TEST_CASE("SEC-01: FrameDecoder resets alpha between valid HX streams") {
+  FrameDecoder decoder;
+  VideoFrame out;
+  CodedFrame repeat;
+  const auto play = [&](Encoder& enc, const VideoFormat& f, uint8_t level) {
+    const size_t pixels = static_cast<size_t>(f.width) * f.height;
+    const Nv12 fill = flatPicture(f.width, f.height, 64, 128);
+    AlphaEncoder matte(f.width, f.height, Quality::High);
+    std::vector<uint8_t> alpha(pixels, level);
+    std::vector<uint8_t> codedAlpha;
+    matte.encode(alpha.data(), f.width, codedAlpha);
+
+    int pictures = 0;
+    int repeats = 0;
+    int64_t ts = 1'000'000;
+    for (int i = 0; i < 32 && (pictures < 3 || repeats == 0); ++i) {
+      for (Packet& packet : enc.encode(fill, i == 0)) {
+        CodedFrame frame;
+        frame.mode = Mode::Hx;
+        frame.codec = enc.codec();
+        frame.format = f;
+        frame.keyframe = packet.keyframe;
+        frame.timestamp = ts;
+        ts += kFrame;
+        frame.data = std::move(packet.data);
+        if (frame.keyframe) {
+          frame.alphaBytes = codedAlpha.size();
+          frame.data.insert(frame.data.end(), codedAlpha.begin(), codedAlpha.end());
+        } else {
+          frame.alphaRepeats = true;
+          repeat = frame;
+          ++repeats;
+        }
+        if (!decoder.decode(frame, out)) continue;
+        ++pictures;
+        CHECK(out.format == f);
+        REQUIRE(out.uyvy.size() == pixels * 3);
+        const auto mask = out.uyvy.end() - static_cast<ptrdiff_t>(pixels);
+        CHECK(std::all_of(mask, out.uyvy.end(), [=](uint8_t pixel) {
+          return std::abs(static_cast<int>(pixel) - level) <= 4;
+        }));
+      }
+    }
+    CHECK(pictures >= 3);
+    REQUIRE(repeats > 0);
+  };
+  const VideoFormat landscape{640, 360, 60, 1, true};
+  const VideoFormat portrait{360, 640, 60, 1, true};
+  {
+    auto enc = openEncoder(Codec::H264, landscape);
+    if (!enc) return;
+    play(*enc, landscape, 32);
+  }
+  decoder.reset();
+  CHECK_FALSE(decoder.decode(repeat, out));  // a valid delta cannot start a decoder after reset
+  auto enc = openEncoder(Codec::H264, portrait);
+  REQUIRE(enc);
+  play(*enc, portrait, 208);
 }

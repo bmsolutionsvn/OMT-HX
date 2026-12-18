@@ -1,0 +1,115 @@
+diff --git a/src/OMTChannel.cs b/src/OMTChannel.cs
+index e9924a1..f799dde 100644
+--- a/src/OMTChannel.cs
++++ b/src/OMTChannel.cs
+@@ -1,4 +1,4 @@
+-﻿/*
++/*
+ * MIT License
+ *
+ * Copyright (c) 2025 Open Media Transport Contributors
+@@ -57,6 +57,10 @@ namespace libomtnet
+         private OMTSenderInfo senderInfo = null;
+         private IPEndPoint endPoint = null;
+         private OMTStatistics statistics = new OMTStatistics();
++        private static long nextDiagnosticId;
++        private readonly long diagnosticId = Interlocked.Increment(ref nextDiagnosticId);
++        private long videoFramesQueued;
++        private long videoFramesRejected;
+ 
+         public delegate void ChangedEventHandler(object sender, OMTEventArgs e);
+         public event ChangedEventHandler Changed;
+@@ -202,6 +206,7 @@ namespace libomtnet
+                     if (length > OMTConstants.VIDEO_MAX_SIZE)
+                     {
+                         statistics.FramesDropped += 1;
++                        if (frame.FrameType == OMTFrameType.Video) videoFramesRejected++;
+                         Debug.WriteLine("OMTChannel.Send.DroppedOversizedFrame");
+                         return 0;
+                     }
+@@ -214,6 +219,7 @@ namespace libomtnet
+                     if (e == null)
+                     {
+                         statistics.FramesDropped += 1;
++                        if (frame.FrameType == OMTFrameType.Video) videoFramesRejected++;
+                         Debug.WriteLine("OMTChannel.Send.DroppedFrame");
+                         return 0;
+                     }
+@@ -224,6 +230,7 @@ namespace libomtnet
+                     e.SetBuffer(0, length);
+                     pool.SendAsync(socket, e);
+                     written = length;
++                    if (frame.FrameType == OMTFrameType.Video) videoFramesQueued++;
+                     if (frame.FrameType != OMTFrameType.Metadata)
+                     {
+                         statistics.Frames += 1;
+@@ -255,6 +262,14 @@ namespace libomtnet
+             }
+         } }
+ 
++        internal OMTVideoSendSnapshotV1 GetVideoSendSnapshotV1()
++        {
++            lock (sendSync)
++            {
++                return new OMTVideoSendSnapshotV1(diagnosticId, Preview, videoFramesQueued, videoFramesRejected);
++            }
++        }
++
+         public OMTStatistics GetStatistics() {
+             OMTStatistics s = statistics;
+             statistics.FramesSinceLast = 0;
+diff --git a/src/OMTSend.cs b/src/OMTSend.cs
+index 7a29644..797d43b 100644
+--- a/src/OMTSend.cs
++++ b/src/OMTSend.cs
+@@ -1,4 +1,4 @@
+-﻿/*
++/*
+ * MIT License
+ *
+ * Copyright (c) 2025 Open Media Transport Contributors
+@@ -36,6 +36,22 @@ using System.Xml;
+ 
+ namespace libomtnet
+ {
++    internal struct OMTVideoSendSnapshotV1
++    {
++        internal readonly long ConnectionId;
++        internal readonly bool Preview;
++        internal readonly long FramesQueued;
++        internal readonly long FramesRejected;
++
++        internal OMTVideoSendSnapshotV1(long connectionId, bool preview, long framesQueued, long framesRejected)
++        {
++            ConnectionId = connectionId;
++            Preview = preview;
++            FramesQueued = framesQueued;
++            FramesRejected = framesRejected;
++        }
++    }
++
+     public class OMTSend : OMTSendReceiveBase
+     {
+         private readonly OMTAddress address;
+@@ -129,6 +145,21 @@ namespace libomtnet
+             this.address.AddAddress(IPAddress.Loopback);
+             this.discovery.RegisterAddress(address);        }
+ 
++        // Local diagnostics only. Sampling never resets legacy counters or changes the on-wire protocol.
++        internal OMTVideoSendSnapshotV1[] GetVideoSendSnapshotsV1()
++        {
++            OMTChannel[] current = channels;
++            if (current == null) return new OMTVideoSendSnapshotV1[0];
++            var result = new List<OMTVideoSendSnapshotV1>(current.Length);
++            foreach (OMTChannel channel in current)
++            {
++                if (!channel.Connected || !channel.IsVideo()) continue;
++                var snapshot = channel.GetVideoSendSnapshotV1();
++                if (channel.Connected) result.Add(snapshot);
++            }
++            return result.ToArray();
++        }
++
+         public override OMTStatistics GetVideoStatistics()
+         {
+             OMTChannel[] ch = channels;

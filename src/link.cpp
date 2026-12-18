@@ -114,6 +114,7 @@ struct Sender::Impl {
   Codec codec = Codec::Hevc;
   omt_send_t* tx = nullptr;
   VideoFormat format;          // what the encoder was opened for
+  bool encoderFullRange = true;  // the fill encoder's bitstream range
   bool vmxAlpha = false;       // with alpha: the GPU codes the fill alone and VMX codes alpha
   const void* gpuKey = nullptr;  // and the D3D11 frames context it takes pictures from, or null
   RetryGate gpuRefused;   // no GPU encoder took D3D11 pictures: they go through memory, retried after a delay
@@ -172,6 +173,7 @@ struct Sender::Impl {
   std::unique_ptr<GpuShrinker> gpuShrinker;
   GpuPicture smallGpu;
   const void* previewKey = nullptr;  // the frames context the preview encoder takes pictures from, or null
+  bool previewFullRange = true;  // the preview encoder's bitstream range
   RetryGate previewGpuRefused;
   std::unique_ptr<BgraToNv12> bgraToNv12;  // sendVideoD3D11, made on first use
   std::unique_ptr<UyvyToNv12> uyvyToNv12;  // sendVideoUyvy, made on first use
@@ -180,7 +182,7 @@ struct Sender::Impl {
   std::string previewMeta;
 
   // vmx: code alpha, when the format has it and VMX takes its size, with VMX rather than stacked under the fill.
-  void openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gpuFrames = nullptr);
+  void openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gpuFrames = nullptr, bool fullRange = true);
   bool askedForKeyframe();
   // True while omt_send_connections is above zero, refreshed at most every 100 ms. Any connection counts.
   bool hasReceivers();
@@ -195,10 +197,10 @@ struct Sender::Impl {
   bool skipVideo();
   // Codes `picture`, or `gpu` when set, with `alphaPlane` when alpha goes by VMX, and sends what comes back.
   void sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock::time_point t0, OMTMediaFrame& f,
-                   const AVFrame* gpu = nullptr);
+                   const AVFrame* gpu = nullptr, bool fullRange = true);
   // The same picture to the preview stream, when a receiver wants it. Its failure never stops the full stream.
   void sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, uint64_t dropped, bool requested,
-                   bool urgent, const AVFrame* gpu);
+                   bool urgent, const AVFrame* gpu, bool fullRange);
   // The Hx send of a Gpu picture. The caller has gated the frame; t0 is when it was handed over, before any conversion.
   void sendGpu(const VideoFrame& frame, Clock::time_point t0);
   // The Full sends of UYVY rows and of a Gpu picture. The caller has gated the frame.
@@ -220,13 +222,13 @@ struct Sender::Impl {
 };
 
 // Opens the encoders for this format and source of pictures, or keeps the ones already open for them.
-void Sender::Impl::openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gpuFrames) {
+void Sender::Impl::openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gpuFrames, bool fullRange) {
   const bool sep = fmt.alpha && vmx && vmxAlphaFits(fmt);
   const void* key = gpuFrames ? gpuFrames->data : nullptr;
   // Preview receivers only: no encoder, so its GPU session is free at once. The next full receiver opens a new one,
   // which starts with a keyframe. ponytail: a full receiver that comes and goes costs an encoder open each time.
   const bool unwanted = fullUnwanted();
-  if (encoder && fmt == format && sep == vmxAlpha && key == gpuKey && !unwanted) return;
+  if (encoder && fmt == format && sep == vmxAlpha && key == gpuKey && encoderFullRange == fullRange && !unwanted) return;
   encoder.reset();  // the old session closes first: a GPU runs only a few at a time
   alphaEncoder.reset();
   stamps.clear();  // the new encoder owes nothing the old one held
@@ -237,12 +239,13 @@ void Sender::Impl::openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gp
   if (unwanted) return;
   const int64_t bitrate = sep ? fillBitrate(fmt, quality, codec) : targetBitrate(fmt, quality, codec);
   auto fill = std::make_unique<Encoder>(codec, fmt.width, sep ? fmt.height : codedHeight(fmt), fmt.fpsN, fmt.fpsD,
-                                        bitrate * governor.percent() / 100, gpuFrames);
+                                        bitrate * governor.percent() / 100, gpuFrames, fullRange);
   // Alpha quality is not a setting: the plane is small, so it always codes at High.
   if (sep) alphaEncoder = std::make_unique<AlphaEncoder>(fmt.width, fmt.height, Quality::High);
   encoder = std::move(fill);
   format = fmt;
   gpuKey = key;
+  encoderFullRange = fullRange;
   policy = KeyframePolicy();  // a new encoder starts with a keyframe
 }
 
@@ -314,7 +317,7 @@ bool Sender::Impl::skipVideo() {
 }
 
 void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock::time_point t0, OMTMediaFrame& f,
-                               const AVFrame* gpu) {
+                               const AVFrame* gpu, bool fullRange) {
   if (lastFrameCoded) {  // pictures after coded frames: the stream starts over, so this picture is a keyframe
     policy = KeyframePolicy();
     lastFrameCoded = false;
@@ -326,7 +329,7 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
   omt_send_getvideostatistics(tx, &omt);
   const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
   if (!encoder) {  // preview receivers only (openEncoder): the full stream would go to nobody
-    sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu);
+    sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu, fullRange);
     return;
   }
   // A bitrate step reopens the encoder on the next frame, at the new bitrate and with a keyframe the slow receiver
@@ -338,7 +341,7 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
       std::lock_guard lock(statsMutex);
       stats.bitratePercent = governor.percent();
     }
-    sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu);
+    sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu, fullRange);
     return;
   }
   const bool key = policy.next(nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent);
@@ -427,11 +430,11 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
     stats.keyframes += keyframes;
     stats.lastEncodeMs = encodeMs;
   }
-  sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu);
+  sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu, fullRange);
 }
 
 void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, uint64_t dropped,
-                               bool requested, bool urgent, const AVFrame* gpu) {
+                               bool requested, bool urgent, const AVFrame* gpu, bool fullRange) {
   if (previewRefused.closed(nowMs) || previewReceivers <= 0) {
     previewEncoder.reset();  // frees its GPU session; the next preview receiver starts a new one, with a keyframe
     previewStamps.clear();
@@ -441,13 +444,14 @@ void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_
   // The preview encoder for this source, taking pictures from `frames` (null: from memory).
   auto open = [&](AVBufferRef* frames) {
     const void* key = frames ? frames->data : nullptr;
-    if (previewEncoder && fmt == previewSource && key == previewKey) return;
+    if (previewEncoder && fmt == previewSource && key == previewKey && previewFullRange == fullRange) return;
     previewEncoder.reset();
     previewStamps.clear();
     previewEncoder = std::make_unique<Encoder>(codec, pf.width, pf.height, pf.fpsN, pf.fpsD,
-                                               targetBitrate(pf, quality, codec), frames);
+                                               targetBitrate(pf, quality, codec), frames, fullRange);
     previewSource = fmt;
     previewKey = key;
+    previewFullRange = fullRange;
     previewPolicy = KeyframePolicy();
   };
   try {
@@ -514,23 +518,24 @@ void Sender::Impl::sendGpu(const VideoFrame& frame, Clock::time_point t0) {
   bool sent = false;
   if (frame.gpu->inVideoMemory() && !gpuRefused.closed(nowMs)) {
     try {
-      openEncoder(fmt, vmx, pic->hw_frames_ctx);
+      openEncoder(fmt, vmx, pic->hw_frames_ctx, frame.fullRange);
     } catch (const std::runtime_error& e) {
       gpuRefused.fail(nowMs);  // no GPU encoder takes D3D11 pictures: through memory, retried after a delay
       fellBack("d3d11 encode", e.what());
     }
     if (!gpuRefused.closed(nowMs)) {
       if (vmxAlpha) alphaPlane.assign(alpha->begin(), alpha->end());
-      sendPicture(fmt, frame.timestamp, t0, f, pic);
+      sendPicture(fmt, frame.timestamp, t0, f, pic, frame.fullRange);
       gpuRefused.succeed();
       sent = true;
     }
   }
   if (!sent) {  // through memory; the picture is already packed as the encoder wants it, premultiplied
     if (!downloadNv12(pic, picture)) throw std::runtime_error("cannot copy the picture from video memory");
-    openEncoder(fmt, vmx);
+    // Download preserves the sample values, so keep the same range signaling.
+    openEncoder(fmt, vmx, nullptr, frame.fullRange);
     if (vmxAlpha) alphaPlane.assign(alpha->begin(), alpha->end());
-    sendPicture(fmt, frame.timestamp, t0, f);
+    sendPicture(fmt, frame.timestamp, t0, f, nullptr, frame.fullRange);
   }
 }
 
@@ -822,6 +827,8 @@ struct HxStream {
   std::shared_ptr<std::vector<uint8_t>> alpha;  // the last VMX alpha plane, which a frame may repeat
   // The alpha of each frame the decoder still holds, by timestamp: a software decoder hands pictures back late.
   std::deque<std::pair<int64_t, std::shared_ptr<const std::vector<uint8_t>>>> pendingAlpha;
+  int alphaWidth = 0;
+  int alphaHeight = 0;
   Codec codec = Codec::Hevc;
   bool haveCodec = false;
   bool haveAlpha = false;
@@ -859,18 +866,28 @@ struct HxStream {
     return same;
   }
 
+  void forgetAlpha() {
+    alpha.reset();
+    pendingAlpha.clear();
+  }
+
   // The stream restarts: the next picture comes from a keyframe.
   void restart() {
     decoder.reset();
-    pendingAlpha.clear();
+    forgetAlpha();
   }
 
   // This frame's alpha plane: its VMX alpha decoded, or the last plane again. Null when there is none to be had.
   std::shared_ptr<const std::vector<uint8_t>> takeAlpha(const VideoFormat& fmt, AlphaPart part,
                                                         std::span<const uint8_t> vmx) {
-    if (part.repeats) return alpha && alpha->size() == static_cast<size_t>(fmt.width) * fmt.height ? alpha : nullptr;
+    if (part.repeats) return alpha && alphaWidth == fmt.width && alphaHeight == fmt.height ? alpha : nullptr;
     if (!alpha || alpha.use_count() > 1) alpha = std::make_shared<std::vector<uint8_t>>();  // others hold the old one
-    if (!alphaDecoder.decode(vmx, fmt.width, fmt.height, *alpha)) alpha.reset();
+    if (!alphaDecoder.decode(vmx, fmt.width, fmt.height, *alpha)) {
+      alpha.reset();
+    } else {
+      alphaWidth = fmt.width;
+      alphaHeight = fmt.height;
+    }
     return alpha;
   }
 
@@ -926,12 +943,12 @@ struct Receiver::Impl {
     stats.lastFallback = std::string(path) + ": " + what;
   }
 
-  // Hands out the picture Readback has ready (or, with wait, the newest one in flight) in the pixels asked for.
-  bool deliver(VideoFrame& out, bool wait) {
+  // Hands out the oldest ready picture in the pixels asked for, bounded by the caller's deadline.
+  bool deliver(VideoFrame& out, bool wait, Clock::time_point deadline) {
     Readback::Picture p;
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
     try {
-      if (!readback.take(wait, picture, out.bgra, p)) return false;
+      if (!readback.take(wait, deadline, picture, out.bgra, p)) return false;
       readbackFailed.succeed();
     } catch (const std::runtime_error& e) {
       readbackFailed.fail(nowMs);
@@ -1045,7 +1062,8 @@ Receiver::Receiver(const std::string& address, PixelFormat pixels, bool preview)
 Receiver::~Receiver() { omt_receive_destroy(d_->rx); }
 
 bool Receiver::receiveVideo(VideoFrame& out, int timeoutMs) {
-  if (!receiveOne(out, timeoutMs)) return false;
+  const auto deadline = timeoutMs < 0 ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(timeoutMs);
+  if (!receiveOne(out, timeoutMs, deadline)) return false;
   // About four times a second, name the picture just handed out, so the sender can time the round trip.
   const auto now = Clock::now();
   if (now - d_->lastEcho >= std::chrono::milliseconds(250)) {
@@ -1060,7 +1078,7 @@ bool Receiver::receiveVideo(VideoFrame& out, int timeoutMs) {
   return true;
 }
 
-bool Receiver::receiveOne(VideoFrame& out, int timeoutMs) {
+bool Receiver::receiveOne(VideoFrame& out, int timeoutMs, Clock::time_point deadline) {
   if (d_->pixels == PixelFormat::Coded) return false;
   out.nv12Y = out.nv12UV = nullptr;  // set below only for an Nv12 receiver, and only for this call
   out.fullRange = true;              // only a Gpu picture can hold limited-range values
@@ -1069,15 +1087,29 @@ bool Receiver::receiveOne(VideoFrame& out, int timeoutMs) {
   // A copy left over from the last call goes out as soon as it is done, unless the next frame comes first (then
   // the copies overlap, as a 4K stream needs on a GTX 1650). Waiting for the next frame instead kept a receiver
   // that once missed the half-frame wait a frame behind: 1080p60 at 25 ms against 15.
+  // An infinite network wait must not also mean an infinite GPU poll.
+  auto readbackDeadline = [&] {
+    return timeoutMs < 0 ? Clock::now() + std::chrono::milliseconds(50) : deadline;
+  };
+  const auto pendingDeadline = readbackDeadline();
   while (!d_->stash && d_->readback.pending() && !d_->readbackFailed.closed(nowMs)) {
-    if (d_->deliver(out, false)) return true;
+    // Probe once before looking for a successor, without blocking a newer packet behind an old copy.
+    if (d_->deliver(out, false, Clock::now())) return true;
     if ((d_->stash = omt_receive(d_->rx, OMTFrameType_Video, 0))) break;
+    if (Clock::now() >= pendingDeadline) return false;
     d_->readback.nap();
+    if (Clock::now() >= pendingDeadline) return false;
   }
   // A stashed frame is still valid: libomt keeps a frame until the next omt_receive for video.
-  OMTMediaFrame* f = d_->stash ? std::exchange(d_->stash, nullptr) : omt_receive(d_->rx, OMTFrameType_Video, timeoutMs);
-  // No newer frame came: hand out the one whose copy is still waiting for a successor.
-  if (!f) return d_->readback.pending() && d_->deliver(out, true);
+  int remaining = timeoutMs;
+  if (timeoutMs >= 0) {
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    remaining = left > 0 ? static_cast<int>(left) : 0;
+  }
+  OMTMediaFrame* f = d_->stash ? std::exchange(d_->stash, nullptr)
+                              : omt_receive(d_->rx, OMTFrameType_Video, remaining);
+  // No newer frame came: a ready copy can still be returned without waiting or discarding the slot.
+  if (!f) return d_->readback.pending() && d_->deliver(out, true, readbackDeadline());
   VideoFormat fmt = formatOf(f);
 
   Codec codec = Codec::Hevc;
@@ -1160,10 +1192,11 @@ bool Receiver::receiveOne(VideoFrame& out, int timeoutMs) {
   const bool vmxAlpha = fmt.alpha && part.any();  // otherwise alpha, if any, is stacked under the fill
   uint64_t seq = 0;
   if (!d_->admit(f, codec, au, vmxAlpha, seq)) return false;
+  if (d_->waiting) d_->hx.forgetAlpha();  // a recovery keyframe carries its own alpha
   d_->hx.open(codec);
   auto fail = [&] {
     d_->waiting = true;
-    d_->hx.pendingAlpha.clear();
+    d_->hx.forgetAlpha();
     d_->discard();
     return false;
   };
@@ -1190,13 +1223,14 @@ bool Receiver::receiveOne(VideoFrame& out, int timeoutMs) {
     if (OMTMediaFrame* next = omt_receive(d_->rx, OMTFrameType_Video, 0)) {
       d_->stash = next;  // taken by the call below, or by the app's next call
       const bool behind = std::exchange(d_->lookedBehind, true);
-      if (behind && d_->skips < kMaxSkips) {
+      // Zero-timeout callers can drain queued packets without sleeping; keep the existing skip bound.
+      if (behind && d_->skips < kMaxSkips && (timeoutMs == 0 || Clock::now() < deadline)) {
         d_->waiting = false;
         struct Depth {
           int& n;
           ~Depth() { --n; }
         } depth{++d_->skips};
-        return receiveOne(out, timeoutMs);
+        return receiveOne(out, timeoutMs, deadline);
       }
     } else {
       d_->lookedBehind = false;
@@ -1238,7 +1272,7 @@ bool Receiver::receiveOne(VideoFrame& out, int timeoutMs) {
           d_->stats.decoder = d_->hx.decoder->name();
           if (!encoder.empty()) d_->stats.encoder = encoder;
         }
-        return d_->deliver(out, false);
+        return d_->deliver(out, false, readbackDeadline());
       }
     }
     if (!downloadNv12(decoded->frame, d_->picture)) return fail();
@@ -1485,7 +1519,7 @@ bool FrameDecoder::decode(const CodedFrame& c, VideoFrame& out) {
   // Hx: the same decode and alpha handling as Receiver::receiveVideo.
   if (c.alphaBytes >= c.data.size()) {  // no room for the fill: the stream is broken
     d_->waiting = true;
-    d_->hx.pendingAlpha.clear();
+    d_->hx.forgetAlpha();
     return false;
   }
   const std::span<const uint8_t> data(c.data);
@@ -1499,10 +1533,13 @@ bool FrameDecoder::decode(const CodedFrame& c, VideoFrame& out) {
   }
   auto fail = [&] {
     d_->waiting = true;
-    d_->hx.pendingAlpha.clear();
+    d_->hx.forgetAlpha();
     return false;
   };
-  if (d_->waiting && !c.keyframe) return false;
+  if (d_->waiting) {
+    if (!c.keyframe) return false;
+    d_->hx.forgetAlpha();  // a recovery keyframe carries its own alpha
+  }
   d_->hx.open(c.codec);
   if (vmxAlpha && !d_->hx.queueAlpha(fmt, part, vmx, c.timestamp)) return fail();
   int64_t timestamp = 0;

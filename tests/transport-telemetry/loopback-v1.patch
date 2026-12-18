@@ -1,0 +1,51 @@
+diff --git a/tests/transport-backpressure/Program.cs b/tests/transport-backpressure/Program.cs
+index 61cb53c..aa7ca00 100644
+--- a/tests/transport-backpressure/Program.cs
++++ b/tests/transport-backpressure/Program.cs
+@@ -117,7 +117,10 @@ void Run(bool slowFirst, bool slowPreview = false)
+         if (!slowFirst)
+         {
+             Require(Pump(WindowFrames, out _) >= 27, "healthy baseline did not sustain the test load");
+-            Require(tx.GetVideoStatistics().FramesDropped == 0, "healthy baseline dropped at the sender");
++            Require(tx.GetVideoSendSnapshotsV1().Length == 1, "baseline does not describe one video channel");
++            var legacy = tx.GetVideoStatistics();
++            Require(legacy.FramesDropped == 0, "healthy baseline dropped at the sender");
++            Require(legacy.FramesSinceLast >= 27, "snapshot reset legacy interval statistics");
+         }
+         using var slowLast = slowFirst ? null : ConnectStalled(tx.Port);
+         WaitFor(() => tx.FullConnections == (slowPreview ? 1 : 2) &&
+@@ -136,13 +139,34 @@ void Run(bool slowFirst, bool slowPreview = false)
+         Console.WriteLine($"slowFirst={slowFirst}, slowPreview={slowPreview}: sender visible drops={drops}, one-channel bytes={acceptedOne}");
+         Require(slowFirst ? drops > 0 : drops == 0, "sender statistics no longer describe just the first channel");
+ 
++        var snapshots = tx.GetVideoSendSnapshotsV1();
++        Require(snapshots.Length == 2, "expected a snapshot for both connected video channels");
++        var stalled = Array.Find(snapshots, row => row.FramesRejected > 0);
++        var good = Array.Find(snapshots, row => row.FramesRejected == 0);
++        Require(stalled.ConnectionId > 0 && good.ConnectionId > 0 &&
++            stalled.ConnectionId != good.ConnectionId, "failed to separate healthy and stalled channels");
++        Require(stalled.Preview == slowPreview && !good.Preview && good.FramesQueued >= 90,
++            "wrong receiver class or unexpected healthy channel counter");
++        Console.WriteLine($"snapshot V1: stalled={stalled.ConnectionId}, preview={stalled.Preview}, rejected={stalled.FramesRejected}; healthy={good.ConnectionId}, queued={good.FramesQueued}, rejected={good.FramesRejected}");
++        var repeated = tx.GetVideoSendSnapshotsV1();
++        Require(Array.Exists(repeated, row => row.ConnectionId == stalled.ConnectionId &&
++            row.FramesRejected == stalled.FramesRejected), "sampling reset a cumulative counter");
++
+         (slow ?? slowLast).Dispose();
+         WaitFor(() => tx.FullConnections == 1 && tx.PreviewConnections == 0, "closed stalled receiver was not removed");
++        var remaining = tx.GetVideoSendSnapshotsV1();
++        Require(remaining.Length == 1 && remaining[0].ConnectionId == good.ConnectionId,
++            "closed channel stayed in the snapshot or healthy channel identity changed");
+         using var resumed = new OMTReceive(address, OMTFrameType.Video, OMTPreferredVideoFormat.UYVYorBGRA,
+             OMTReceiveFlags.CompressedOnly | (slowPreview ? OMTReceiveFlags.Preview : OMTReceiveFlags.None));
+         WaitFor(() => tx.FullConnections == (slowPreview ? 1 : 2) &&
+             (!slowPreview || tx.PreviewConnections == 1), "returning receiver did not subscribe");
+         Require(Pump(WindowFrames, out _, resumed) >= 27, "healthy receiver did not sustain recovery window");
++        var recovery = tx.GetVideoSendSnapshotsV1();
++        Require(recovery.Length == 2 && Array.Exists(recovery, row =>
++            row.ConnectionId != stalled.ConnectionId && row.ConnectionId != good.ConnectionId &&
++            row.Preview == slowPreview && row.FramesQueued >= 27 && row.FramesRejected == 0),
++            "returning connection did not receive a new identity with independent counters");
+     }
+     finally
+     {

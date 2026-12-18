@@ -1,5 +1,6 @@
 // BGRA or RGBA or UYVY -> NV12 D3D11 frame on the GPU, so a picture reaches the encoder without leaving video memory.
 #include "codec.h"
+#include "readback_wait.h"
 
 #include <algorithm>
 #include <array>
@@ -548,7 +549,8 @@ struct Readback::Impl {
     }
   }
 
-  bool take(bool wait, Nv12& nv12, std::vector<uint8_t>& bgra, Picture& out) {
+  bool take(bool wait, ReadbackClock::time_point deadline, Nv12& nv12, std::vector<uint8_t>& bgra,
+            Picture& out) {
     // Pictures go out in order and none is skipped here: skipping stale frames is receiveVideo's job, before the
     // decode. Skipping here dropped every picture the copy left behind: 1080p60 received 48 fps on a GTX 1650.
     Slot* oldest = nullptr;
@@ -568,16 +570,17 @@ struct Readback::Impl {
     const bool mayKeep = oldest == newest && !wait;
     // Polled, never a blocking Map: that one holds the decoder's lock and, on a GTX 1650, took 17 ms for a 4K NV12
     // copy and up to 70 ms for BGRA (2026-11-04), against 1.3 and 3 ms of GPU work.
-    HRESULT hr;
-    for (;;) {
-      {
-        Lock lock(hw);
-        hr = ctx->Map(oldest->staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
-      }
-      if (hr != DXGI_ERROR_WAS_STILL_DRAWING) break;
-      if (mayKeep && std::chrono::steady_clock::now() - oldest->queued >= half) return false;
-      nap();
-    }
+    const auto soft = mayKeep ? oldest->queued + half : ReadbackClock::time_point::max();
+    HRESULT hr = S_OK;
+    const auto poll = [&] {
+      Lock lock(hw);
+      hr = ctx->Map(oldest->staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+      if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return ReadbackPoll::Pending;
+      return FAILED(hr) ? ReadbackPoll::Failed : ReadbackPoll::Ready;
+    };
+    const auto result = pollReadback(soft, deadline, poll, [] { return ReadbackClock::now(); }, [this] { nap(); });
+    // Neither budget ending nor an unfinished copy means the device failed. Keep the slot for a later call.
+    if (result == ReadbackPoll::Pending || result == ReadbackPoll::Expired) return false;
     Lock lock(hw);
     pick->pending = false;
     check(hr, "Map of the staging texture");
@@ -622,8 +625,9 @@ void Readback::push(const AVFrame* frame, const VideoFormat& format, int64_t tim
   d_->push(frame, format, timestamp, bgra, started);
 }
 
-bool Readback::take(bool wait, Nv12& nv12, std::vector<uint8_t>& bgra, Picture& out) {
-  return d_->take(wait, nv12, bgra, out);
+bool Readback::take(bool wait, ReadbackClock::time_point deadline, Nv12& nv12, std::vector<uint8_t>& bgra,
+                    Picture& out) {
+  return d_->take(wait, deadline, nv12, bgra, out);
 }
 
 bool Readback::pending() const {
@@ -666,7 +670,7 @@ bool Readback::accepts(const AVFrame*) { return false; }
 void Readback::push(const AVFrame*, const VideoFormat&, int64_t, bool, std::chrono::steady_clock::time_point) {
   throw std::runtime_error("D3D11 readback is Windows only");
 }
-bool Readback::take(bool, Nv12&, std::vector<uint8_t>&, Picture&) { return false; }
+bool Readback::take(bool, ReadbackClock::time_point, Nv12&, std::vector<uint8_t>&, Picture&) { return false; }
 void Readback::nap() {}
 void Readback::clear() {}
 bool Readback::pending() const { return false; }

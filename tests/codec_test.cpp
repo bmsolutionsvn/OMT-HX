@@ -442,3 +442,32 @@ TEST_CASE("Decoder: a stream of the other codec never becomes a picture") {
     CHECK(dec.decode(all[i].data, static_cast<int64_t>(i), out, ts) != Decoded::Picture);
   }
 }
+
+TEST_CASE("SEC-01: VMX alpha publishes only the current decoded plane") {
+  AlphaDecoder decoder;
+  std::vector<uint8_t> output;
+  const auto makePlane = [](int w, int h, uint8_t level) {
+    AlphaEncoder encoder(w, h, Quality::High);
+    const std::vector<uint8_t> pixels(static_cast<size_t>(w) * h, level);
+    std::vector<uint8_t> encoded;
+    encoder.encode(pixels.data(), w, encoded);
+    return encoded;
+  };
+  const auto checkPlane = [&](const std::vector<uint8_t>& input, int w, int h, int level) {
+    REQUIRE(decoder.decode(input, w, h, output));
+    REQUIRE(output.size() == static_cast<size_t>(w) * h);
+    CHECK(std::all_of(output.begin(), output.end(), [=](uint8_t pixel) {
+      return std::abs(static_cast<int>(pixel) - level) <= 4;
+    }));
+  };
+  const auto dark = makePlane(640, 360, 32);
+  const auto light = makePlane(360, 640, 208);  // same byte count as the landscape plane
+  const auto small = makePlane(320, 180, 96);
+
+  checkPlane(dark, 640, 360, 32);
+  CHECK_FALSE(decoder.decode({}, 640, 360, output));  // no new alpha was supplied
+  CHECK(output.empty());
+  checkPlane(light, 360, 640, 208);
+  checkPlane(small, 320, 180, 96);
+  checkPlane(dark, 640, 360, 32);
+}
