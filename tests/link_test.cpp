@@ -1004,6 +1004,32 @@ TEST_CASE("a Gpu receiver of a plain OMT source hands back UYVY, which a Full se
   CHECK(back.format == f);
 }
 
+TEST_CASE("a limited-range HX picture relayed from a Gpu receiver to a Full sender keeps its levels") {
+  if (!hardware(Codec::Hevc)) return;
+  const VideoFormat f{640, 360, 60, 1, false};
+  auto enc = openEncoder(Codec::Hevc, f, false);
+  if (!enc) return;
+  Sender source("omthx-test-gpu-limited-full-in", Mode::Hx, Quality::Medium, Codec::Hevc);
+  Receiver gpu(source.address(), PixelFormat::Gpu);
+  Sender out("omthx-test-gpu-limited-full-out", Mode::Full, Quality::High);
+  Receiver downstream(out.address());
+  REQUIRE(waitForReceiver(source));
+  CodedPump pump(source, *enc, f, flatPicture(f.width, f.height, 16, 235));
+  VideoFrame frame, back;
+  const int got = relayed(
+      [&] {
+        if (!gpu.receiveVideo(frame, 20) || !frame.gpu) return;
+        CHECK_FALSE(frame.fullRange);
+        out.sendVideo(frame);
+      },
+      downstream, back, 10);
+  REQUIRE(got == 10);
+  const int black = bgraGrey(back.bgra, f.width, f.height, false), white = bgraGrey(back.bgra, f.width, f.height, true);
+  MESSAGE("black " << black << ", white " << white);
+  CHECK(black <= 6);  // video black, not raised to grey
+  CHECK(white >= 249);
+}
+
 TEST_CASE("an HX relay passes coded frames on, and keyframe requests back") {
   if (!hardware(Codec::Hevc)) return;
   const VideoFormat f{640, 360, 60, 1, false};
@@ -1087,6 +1113,72 @@ TEST_CASE("a sender switches from coded frames to pictures and back") {
   CHECK(second >= 10);
   CHECK(third >= 10);
   CHECK(asked);
+}
+
+TEST_CASE("a preview receiver keeps getting pictures when its sender switches to coded frames") {
+  if (!hardware(Codec::Hevc)) return;
+  const VideoFormat f{1280, 720, 60, 1, false};
+  Sender source("omthx-test-prevswitch-in", Mode::Hx, Quality::Medium, Codec::Hevc);
+  Receiver coded(source.address(), PixelFormat::Coded);
+  Sender relay("omthx-test-prevswitch-out", Mode::Hx, Quality::Medium);
+  Receiver small(relay.address(), PixelFormat::Bgra, true);
+  Pump pump(source, f);
+
+  std::vector<uint8_t> bgra;
+  VideoFrame out;
+  int previews = 0;
+  auto next = Clock::now();
+  for (int i = 0; i < 600 && previews < 10; ++i) {  // pictures until the preview stream runs
+    drawPattern(bgra, f.width, f.height, i, f.alpha);
+    relay.sendVideo(f, bgra, false, 1'000'000 + i * kFrame);
+    if (small.receiveVideo(out, 0) && out.format.width == 640) ++previews;
+    next += std::chrono::microseconds(16'667);
+    std::this_thread::sleep_until(next);
+  }
+  REQUIRE(previews == 10);
+
+  int got = 0;  // coded frames have no preview: the preview receiver must get the full stream instead
+  for (const auto until = Clock::now() + std::chrono::seconds(2); Clock::now() < until;) {
+    if (CodedFrame c; coded.receiveCoded(c, 20)) relay.sendCoded(c);
+    if (relay.keyframeRequested()) coded.requestKeyframe();
+    if (small.receiveVideo(out, 0)) ++got;
+  }
+  CHECK(got >= 10);
+}
+
+TEST_CASE("a second keyframe request inside 200 ms still reaches the sender") {
+  if (!hardware(Codec::Hevc)) return;
+  const VideoFormat f{640, 360, 60, 1, false};
+  Sender source("omthx-test-ask2-in", Mode::Hx, Quality::Medium, Codec::Hevc);
+  Receiver coded(source.address(), PixelFormat::Coded);
+  Sender relay("omthx-test-ask2-out", Mode::Hx, Quality::Medium);
+  Receiver downstream(relay.address());
+  Pump pump(source, f);
+  VideoFrame out;
+  // Relays the source and reads the downstream receiver until `done`, or `ms` passes; true when done.
+  auto run = [&](int ms, auto done) {
+    for (const auto until = Clock::now() + std::chrono::milliseconds(ms); Clock::now() < until;) {
+      if (CodedFrame c; coded.receiveCoded(c, 5)) relay.sendCoded(c);
+      downstream.receiveVideo(out, 0);
+      if (done()) return true;
+    }
+    return false;
+  };
+  REQUIRE(run(5000, [&] {
+    if (relay.keyframeRequested()) coded.requestKeyframe();  // the join
+    return downstream.stats().framesReceived >= 30;
+  }));
+  run(300, [] { return false; });
+  while (relay.keyframeRequested()) {
+  }
+
+  downstream.requestKeyframe();
+  const auto t0 = Clock::now();
+  REQUIRE(run(1000, [&] { return relay.keyframeRequested(); }));
+  downstream.requestKeyframe();  // a second ask, well inside the receiver's 200 ms limit
+  const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+  MESSAGE("second ask " << gap << " ms after the first");
+  CHECK(run(1000, [&] { return relay.keyframeRequested(); }));
 }
 
 TEST_CASE("a coded stream that starts mid-GOP shows nothing until its next keyframe") {
