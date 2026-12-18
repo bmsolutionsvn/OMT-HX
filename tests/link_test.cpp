@@ -1051,7 +1051,7 @@ TEST_CASE("a sender switches from coded frames to pictures and back") {
   Receiver downstream(relay.address(), PixelFormat::Uyvy);
   Pump pump(source, f);
   for (const auto until = Clock::now() + std::chrono::seconds(5);
-       relay.stats().connections == 0 && Clock::now() < until;)
+       !relay.hasReceivers() && Clock::now() < until;)  // a video receiver, not just any connection
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
   std::vector<uint8_t> bgra;
@@ -1120,7 +1120,7 @@ TEST_CASE("a coded stream that starts mid-GOP shows nothing until its next keyfr
   Sender relay("omthx-test-midgop-out", Mode::Hx, Quality::Medium);
   Receiver downstream(relay.address());
   for (const auto until = Clock::now() + std::chrono::seconds(5);
-       relay.stats().connections == 0 && Clock::now() < until;)
+       !relay.hasReceivers() && Clock::now() < until;)  // a video receiver, not just any connection
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   std::thread replay([&] {
     auto next = Clock::now();
