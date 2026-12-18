@@ -11,6 +11,33 @@ Since 2026-10-20 the GPU codes the fill alone and alpha goes by VMX on the CPU, 
 fill. The current alpha figures are in the two-PC table and the 2026-10-20 table; the tables after
 those keep the stacked-alpha numbers they were measured with.
 
+## 2026-12-18: receiver isolation
+
+Drops are read per video connection, a join is served on the next frame, and preview routing follows an
+explicit flag (spec `docs/superpowers/specs/2026-12-18-hx-receiver-isolation-design.md`). One PC,
+`measure.ps1 -Seconds 15 -Only 60`, the same day and machine for both columns, delay avg ms:
+
+| Case | Before (036cf20) | After |
+|------|------------------|-------|
+| hx 720p60 | 10.9 | 10.3 |
+| hx 1080p60 | 16.7 | 17.0 |
+| hx 1080p60 low | 16.4 | 15.8 |
+| hx 1080p60 high | 18.4 | 18.2 |
+| hx 1440p60 | 34.8 | 30.6 |
+| h264 1080p60 | 16.7 | 16.8 |
+| h264 720p60 | 11.0 | 11.1 |
+| full 1080p60 | 8.1 | 8.0 |
+
+- **No delay cost**: every row is within run-to-run noise of the build before. Both columns sit 1 to 2 ms
+  above 2026-11-04's figures, which is the machine on the day, not the change.
+- **Join**: a receiver joining a busy 720p60 source discarded 1 frame before its first picture (link test
+  "a receiver joining a busy HX source discards at most 6 frames"), against 11 on the build before. The
+  target was 6 or fewer.
+- **One slow receiver**: the transport harness's stalled receiver recorded 115 drops and the healthy one
+  none, in both connection orders; with one of two receivers dropping, the bitrate stays at 100 %
+  (`ReceiverCongestion` tests). `measure.ps1` has one receiver per case, so its Discarded column (0 here)
+  does not exercise joins mid-stream.
+
 ## 2026-11-10: the software decoder
 
 The software `Decoder` (`src/decoder.cpp`, the fallback after `av_hwdevice_ctx_create` fails) drops
