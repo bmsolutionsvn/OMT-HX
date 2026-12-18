@@ -131,13 +131,16 @@ struct Sender::Impl {
   std::vector<uint8_t> uyva;  // Full: a UYVA picture whose alpha plane did not follow its UYVY plane
   std::vector<uint8_t> gpuUyva;  // Full: a Gpu picture copied to memory
   KeyframePolicy policy;
-  // Lowers the full stream's bitrate while libomt keeps dropping frames, then raises it again (reopens the encoder).
+  ReceiverCongestion congestion;
+  std::vector<OMTConnectionStats> videoConnections;
+  std::vector<ConnectionDrops> drops;
+  void readCongestion(int64_t nowMs);
+  // Lower the full stream's bitrate only when most receivers on it are losing frames.
   BitrateGovernor governor;
   IdleGate gate;  // send only while a receiver is connected
   std::atomic<bool> appKeyframe{false};
   std::atomic<bool> forward{false};  // sendCoded: a receiver asked for a keyframe
   bool lastFrameCoded = false;       // the last video frame sent was coded, not a picture
-  uint64_t codedDropped = 0;
   std::deque<int64_t> stamps;  // timestamps of pictures the encoder still holds
   uint64_t seq = 0;            // number of the next coded frame, carried in its metadata
   std::string seqMeta;
@@ -146,7 +149,7 @@ struct Sender::Impl {
   std::deque<std::pair<int64_t, Clock::time_point>> sentAt;  // recent frames' timestamps and send times, for echoes
   std::mutex statsMutex;
   SenderStats stats;
-  // omt_send_connections, cached: the gate asks every frame, and the count costs a lock in libomt.
+  // Cache the video connection counts since the gate asks every frame.
   std::mutex receiversMutex;                     // one refresh at a time, so a stale count cannot outlive a fresh one
   int64_t receiversCheckedMs = -1;               // -1: never read, so the first call always counts
   int receivers = 0;
@@ -190,7 +193,7 @@ struct Sender::Impl {
   // vmx: code alpha, when the format has it and VMX takes its size, with VMX rather than stacked under the fill.
   void openEncoder(const VideoFormat& fmt, bool vmx, AVBufferRef* gpuFrames = nullptr, bool fullRange = true);
   bool askedForKeyframe();
-  // True while omt_send_connections is above zero, refreshed at most every 100 ms. Any connection counts.
+  // True while a full or preview video receiver is connected, refreshed at most every 100 ms.
   bool hasReceivers();
   // True when every video receiver takes the preview stream and it is coded: libomt then sends full HX frames to
   // nobody, so the full stream is not coded either. Not while preview coding fails: those receivers get the full one.
@@ -205,8 +208,8 @@ struct Sender::Impl {
   void sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock::time_point t0, OMTMediaFrame& f,
                    const AVFrame* gpu = nullptr, bool fullRange = true);
   // The same picture to the preview stream, when a receiver wants it. Its failure never stops the full stream.
-  void sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, uint64_t dropped, bool requested,
-                   bool urgent, const AVFrame* gpu, bool fullRange);
+  void sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, bool requested, bool urgent,
+                   const AVFrame* gpu, bool fullRange);
   // The Hx send of a Gpu picture. The caller has gated the frame; t0 is when it was handed over, before any conversion.
   void sendGpu(const VideoFrame& frame, Clock::time_point t0);
   // The Full sends of UYVY rows and of a Gpu picture. The caller has gated the frame.
@@ -282,10 +285,9 @@ bool Sender::Impl::hasReceivers() {
   const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
   std::lock_guard lock(receiversMutex);
   if (receiversCheckedMs >= 0 && nowMs - receiversCheckedMs < 100) return receivers > 0;
-  receivers = omt_send_connections(tx);
-  // Video receivers only: a receiver's audio connection may land in a later refresh, and is no new viewer.
   const int preview = omt_send_previewconnections(tx), full = omt_send_fullconnections(tx);
-  if (preview + full > previewReceivers + fullReceivers) joined = true;
+  if (preview + full > receivers) joined = true;
+  receivers = preview + full;
   previewReceivers = preview;
   fullReceivers = full;
   receiversCheckedMs = nowMs;
@@ -323,6 +325,25 @@ bool Sender::Impl::skipVideo() {
   return true;
 }
 
+void Sender::Impl::readCongestion(int64_t nowMs) {
+  // libomt returns the whole count even when the buffer is short. Keep both buffers for the next frame.
+  int count;
+  for (;;) {
+    const int size = static_cast<int>(videoConnections.size());
+    count = omt_send_getvideoconnections(tx, videoConnections.data(), size);
+    if (count <= size) break;
+    videoConnections.resize(count);
+  }
+  drops.clear();
+  for (int i = 0; i < count; ++i) {
+    const auto& row = videoConnections[i];
+    drops.push_back({row.Id, row.Preview != 0, static_cast<uint64_t>(row.FramesDropped)});
+  }
+  congestion.update(nowMs, drops, previewRunning);
+  std::lock_guard lock(statsMutex);
+  stats.framesDropped = congestion.totalDropped();
+}
+
 void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock::time_point t0, OMTMediaFrame& f,
                                const AVFrame* gpu, bool fullRange) {
   if (lastFrameCoded) {  // pictures after coded frames: the stream starts over, so this picture is a keyframe
@@ -332,26 +353,25 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
   const bool requested = askedForKeyframe();
   const bool urgent = appKeyframe.exchange(false) | joined.exchange(false);  // not held up by the back-off
   noteSent(timestamp, t0);  // t0: when sendVideo* was called, before the pack
-  OMTStatistics omt = {};
-  omt_send_getvideostatistics(tx, &omt);
   const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+  readCongestion(nowMs);
   if (!encoder) {  // preview receivers only (openEncoder): the full stream would go to nobody
-    sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu, fullRange);
+    sendPreview(fmt, timestamp, nowMs, requested, urgent, gpu, fullRange);
     return;
   }
   // A bitrate step reopens the encoder on the next frame, at the new bitrate and with a keyframe the slow receiver
   // needs anyway. This frame goes uncoded rather than reopening mid-send.
-  if (governor.next(nowMs, static_cast<uint64_t>(omt.FramesDropped))) {
+  if (governor.next(nowMs, congestion.uplinkDropped())) {
     encoder.reset();
     alphaEncoder.reset();
     {
       std::lock_guard lock(statsMutex);
       stats.bitratePercent = governor.percent();
     }
-    sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu, fullRange);
+    sendPreview(fmt, timestamp, nowMs, requested, urgent, gpu, fullRange);
     return;
   }
-  const bool key = policy.next(nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent);
+  const bool key = policy.next(nowMs, congestion.fullDropped(), requested, urgent);
 
   std::vector<Packet> packets;
   PendingAlpha alpha;
@@ -437,17 +457,18 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
     stats.keyframes += keyframes;
     stats.lastEncodeMs = encodeMs;
   }
-  sendPreview(fmt, timestamp, nowMs, static_cast<uint64_t>(omt.FramesDropped), requested, urgent, gpu, fullRange);
+  sendPreview(fmt, timestamp, nowMs, requested, urgent, gpu, fullRange);
 }
 
-void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, uint64_t dropped,
-                               bool requested, bool urgent, const AVFrame* gpu, bool fullRange) {
+void Sender::Impl::sendPreview(const VideoFormat& fmt, int64_t timestamp, int64_t nowMs, bool requested, bool urgent,
+                               const AVFrame* gpu, bool fullRange) {
   if (previewRefused.closed(nowMs) || previewReceivers <= 0) {
     previewEncoder.reset();  // frees its GPU session; the next preview receiver starts a new one, with a keyframe
     setPreviewRunning(false);
     previewStamps.clear();
     return;
   }
+  const uint64_t dropped = congestion.previewDropped();
   const VideoFormat pf = previewFormat(fmt);
   // The preview encoder for this source, taking pictures from `frames` (null: from memory).
   auto open = [&](AVBufferRef* frames) {
@@ -771,11 +792,9 @@ void Sender::sendCoded(const CodedFrame& c) {
     f.FrameMetadataLength = static_cast<int>(d_->seqMeta.size() + 1);
   }
   // A keyframe request, or a frame libomt dropped for a slow receiver, is for this source's source to answer.
-  OMTStatistics omt = {};
-  omt_send_getvideostatistics(d_->tx, &omt);
-  const uint64_t dropped = static_cast<uint64_t>(omt.FramesDropped);
-  if (d_->askedForKeyframe() || dropped > d_->codedDropped) d_->forward = true;
-  d_->codedDropped = dropped;
+  const uint64_t before = d_->congestion.totalDropped();
+  d_->readCongestion(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - d_->start).count());
+  if (d_->askedForKeyframe() || d_->congestion.totalDropped() > before) d_->forward = true;
   d_->noteSent(f.Timestamp);
   omt_send(d_->tx, &f);
   std::lock_guard lock(d_->statsMutex);
@@ -791,7 +810,7 @@ bool Sender::hasReceivers() { return d_->hasReceivers(); }
 void Sender::sendAudio(std::span<const float> planar, int sampleRate, int channels, int64_t timestamp) {
   if (channels <= 0 || channels > 32 || planar.empty() || planar.size() % static_cast<size_t>(channels) != 0)
     throw std::invalid_argument("audio must hold the same number of samples for each of 1 to 32 channels");
-  if (!d_->hasReceivers()) return;  // nobody to hear it
+  if (omt_send_connections(d_->tx) == 0) return;  // an audio receiver need not take video
   OMTMediaFrame f = {};
   f.Type = OMTFrameType_Audio;
   f.Codec = OMTCodec_FPA1;
@@ -818,7 +837,6 @@ SenderStats Sender::stats() {
   std::lock_guard lock(d_->statsMutex);
   SenderStats s = d_->stats;
   s.bytesSent = static_cast<uint64_t>(omt.BytesSent);
-  s.framesDropped = static_cast<uint64_t>(omt.FramesDropped);
   s.connections = omt_send_connections(d_->tx);
   return s;
 }

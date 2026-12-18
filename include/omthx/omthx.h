@@ -53,7 +53,7 @@ struct SenderStats {
   uint64_t framesSent = 0;
   uint64_t keyframes = 0;      // Hx only
   uint64_t bytesSent = 0;      // wire bytes, summed over all receivers
-  uint64_t framesDropped = 0;  // a receiver was too slow to take a frame
+  uint64_t framesDropped = 0;  // summed over all video receivers
   double lastEncodeMs = 0;     // Hx only: pack and encode of the last frame
   int connections = 0;
   // From sending a frame to a receiver handing it to its app, plus the receiver's short reply, timed on this PC's

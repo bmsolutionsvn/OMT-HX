@@ -12,6 +12,8 @@
 #include <thread>
 #include <vector>
 
+#include <libomt.h>
+
 #include "codec.h"
 #include "omthx/omthx.h"
 #include "pattern.h"
@@ -1617,6 +1619,27 @@ TEST_CASE("an HX sender with no receiver codes nothing") {
   VideoFrame frame;
   REQUIRE(receiveSome(receiver, frame, 1, 3) == 1);
   CHECK(sender.hasReceivers());
+}
+
+TEST_CASE("an audio-only connection does not wake an HX sender's video") {
+  if (!hardware(Codec::Hevc)) return;
+  const VideoFormat f{640, 360, 60, 1, false};
+  Sender sender("omthx-test-idle-audio", Mode::Hx, Quality::Medium, Codec::Hevc);
+  Pump pump(sender, f);
+  std::unique_ptr<omt_receive_t, decltype(&omt_receive_destroy)> audio(
+      omt_receive_create(sender.address().c_str(), OMTFrameType_Audio, OMTPreferredVideoFormat_UYVYorUYVA,
+                         OMTReceiveFlags_None),
+      omt_receive_destroy);
+  REQUIRE(audio != nullptr);
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  CHECK(omt_receive(audio.get(), OMTFrameType_Audio, 100) != nullptr);
+  CHECK(sender.stats().framesSent == 0);
+  CHECK(sender.stats().framesIdle > 0);
+  CHECK_FALSE(sender.hasReceivers());
+
+  Receiver receiver(sender.address());
+  VideoFrame frame;
+  REQUIRE(receiveSome(receiver, frame, 1, 3) == 1);
 }
 
 TEST_CASE("a receiver that comes back to a warm HX sender gets a keyframe at once") {
