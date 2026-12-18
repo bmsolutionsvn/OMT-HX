@@ -432,6 +432,111 @@ TEST_CASE("BitrateGovernor: a drop count that goes down is the new baseline, wit
   CHECK(g.percent() == 56);
 }
 
+TEST_CASE("ReceiverCongestion: a first sighting is a baseline") {
+  ReceiverCongestion c;
+  ConnectionDrops rows[] = {{1, false, 5}};
+  c.update(0, rows, false);
+  CHECK(c.fullDropped() == 0);
+  CHECK(c.previewDropped() == 0);
+  CHECK(c.uplinkDropped() == 0);
+  CHECK(c.totalDropped() == 0);
+}
+
+TEST_CASE("ReceiverCongestion: one of two full receivers dropping is keyframe trouble, not uplink trouble") {
+  ReceiverCongestion c;
+  ConnectionDrops rows[] = {{1, false, 0}, {2, false, 0}};
+  c.update(0, rows, false);
+  rows[0].dropped = 3;
+  c.update(16, rows, false);
+  CHECK(c.fullDropped() == 3);
+  CHECK(c.uplinkDropped() == 0);
+  CHECK(c.totalDropped() == 3);
+}
+
+TEST_CASE("ReceiverCongestion: both full receivers dropping within 2 s is uplink trouble") {
+  ReceiverCongestion c;
+  ConnectionDrops rows[] = {{1, false, 0}, {2, false, 0}};
+  c.update(0, rows, false);
+  rows[0].dropped = 1;
+  c.update(100, rows, false);
+  CHECK(c.uplinkDropped() == 0);
+  rows[1].dropped = 2;
+  c.update(1'500, rows, false);
+  CHECK(c.uplinkDropped() == 2);
+  c.update(1'600, rows, false);
+  CHECK(c.uplinkDropped() == 2);
+  rows[1].dropped = 3;
+  c.update(3'700, rows, false);  // the first receiver's drop is over 2 s old
+  CHECK(c.uplinkDropped() == 2);
+  CHECK(c.fullDropped() == 4);
+}
+
+TEST_CASE("ReceiverCongestion: one full receiver behaves as before") {
+  ReceiverCongestion c;
+  ConnectionDrops rows[] = {{1, false, 0}};
+  c.update(0, rows, false);
+  rows[0].dropped = 4;
+  c.update(16, rows, false);
+  CHECK(c.uplinkDropped() == 4);
+  CHECK(c.fullDropped() == 4);
+}
+
+TEST_CASE("ReceiverCongestion: preview drops stay on the preview stream while it runs") {
+  ReceiverCongestion c;
+  ConnectionDrops rows[] = {{1, false, 0}, {2, true, 0}};
+  c.update(0, rows, true);
+  rows[1].dropped = 5;
+  c.update(16, rows, true);
+  CHECK(c.previewDropped() == 5);
+  CHECK(c.fullDropped() == 0);
+  CHECK(c.uplinkDropped() == 0);
+  CHECK(c.totalDropped() == 5);
+}
+
+TEST_CASE("ReceiverCongestion: preview receivers count as full while preview is not running") {
+  ReceiverCongestion c;
+  ConnectionDrops rows[] = {{1, false, 0}, {2, true, 0}};
+  c.update(0, rows, false);
+  rows[0].dropped = rows[1].dropped = 1;
+  c.update(16, rows, false);
+  CHECK(c.fullDropped() == 2);
+  CHECK(c.uplinkDropped() == 2);
+  CHECK(c.previewDropped() == 0);
+}
+
+TEST_CASE("ReceiverCongestion: class flip keeps the baseline") {
+  ReceiverCongestion c;
+  ConnectionDrops rows[] = {{1, false, 7}};
+  c.update(0, rows, true);
+  rows[0].preview = true;
+  c.update(16, rows, true);
+  CHECK(c.fullDropped() == 0);
+  CHECK(c.previewDropped() == 0);
+  CHECK(c.uplinkDropped() == 0);
+  CHECK(c.totalDropped() == 0);
+  rows[0].dropped = 9;
+  c.update(32, rows, true);
+  CHECK(c.previewDropped() == 2);
+}
+
+TEST_CASE("ReceiverCongestion: vanished connections are forgotten; counters never go down") {
+  ReceiverCongestion c;
+  ConnectionDrops rows[] = {{1, false, 4}};
+  c.update(0, rows, false);
+  c.update(16, {}, false);
+  rows[0].dropped = 6;
+  c.update(32, rows, false);
+  CHECK(c.totalDropped() == 0);
+  rows[0].dropped = 2;
+  c.update(48, rows, false);
+  CHECK(c.totalDropped() == 0);
+  rows[0].dropped = 3;
+  c.update(64, rows, false);
+  CHECK(c.totalDropped() == 1);
+  c.update(80, {}, false);
+  CHECK(c.totalDropped() == 1);
+}
+
 TEST_CASE("IdleGate: sends while a receiver is connected") {
   IdleGate g;
   CHECK(g.next(0, true) == IdleGate::Step::Send);

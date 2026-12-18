@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -128,6 +129,37 @@ class BitrateGovernor {
   int64_t troubleStartMs_ = 0;
   int64_t lastRiseMs_ = 0;
   int64_t lastChangeMs_ = 0;
+};
+
+struct ConnectionDrops {
+  int64_t id = 0;
+  bool preview = false;
+  uint64_t dropped = 0;
+};
+
+// Each stream sees its own drops. The governor sees new full drops only when more than half of the
+// receivers getting the full stream have dropped frames within the last kWindowMs.
+class ReceiverCongestion {
+ public:
+  static constexpr int64_t kWindowMs = BitrateGovernor::kQuietMs;
+  // Once per coded frame. While preview is off, preview receivers get the full stream.
+  void update(int64_t nowMs, std::span<const ConnectionDrops> rows, bool previewRunning);
+  uint64_t fullDropped() const { return fullDropped_; }
+  uint64_t previewDropped() const { return previewDropped_; }
+  uint64_t uplinkDropped() const { return uplinkDropped_; }
+  uint64_t totalDropped() const { return fullDropped_ + previewDropped_; }
+
+ private:
+  struct Connection {
+    int64_t id;
+    bool preview;
+    uint64_t baseline;
+    std::optional<int64_t> lastDropMs;
+  };
+  std::vector<Connection> connections_;
+  uint64_t fullDropped_ = 0;
+  uint64_t previewDropped_ = 0;
+  uint64_t uplinkDropped_ = 0;
 };
 
 // Whether a sender codes this video frame: only while a receiver is connected (encode on demand).

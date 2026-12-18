@@ -208,6 +208,38 @@ bool BitrateGovernor::next(int64_t nowMs, uint64_t dropped) {
   return percent_ != before;
 }
 
+void ReceiverCongestion::update(int64_t nowMs, std::span<const ConnectionDrops> rows, bool previewRunning) {
+  size_t full = 0, troubled = 0;
+  uint64_t newFull = 0;
+  // Keep the connections in snapshot order so a stable set takes one comparison per row.
+  size_t seen = 0;
+  for (const auto& row : rows) {
+    const bool preview = previewRunning && row.preview;
+    size_t i = seen;
+    while (i < connections_.size() && connections_[i].id != row.id) ++i;
+    if (i == connections_.size()) connections_.push_back({row.id, preview, row.dropped, {}});
+    if (i != seen) std::swap(connections_[seen], connections_[i]);
+    auto& connection = connections_[seen++];
+
+    // A stream change keeps the baseline, but trouble on the old stream stays there.
+    if (connection.preview != preview || row.dropped < connection.baseline) connection.lastDropMs.reset();
+    const uint64_t delta = row.dropped > connection.baseline ? row.dropped - connection.baseline : 0;
+    connection.preview = preview;
+    connection.baseline = row.dropped;
+    if (delta) connection.lastDropMs = nowMs;
+    if (preview) {
+      previewDropped_ += delta;
+    } else {
+      newFull += delta;
+      ++full;
+      if (connection.lastDropMs && nowMs - *connection.lastDropMs < kWindowMs) ++troubled;
+    }
+  }
+  connections_.resize(seen);  // forget connections missing from this snapshot
+  fullDropped_ += newFull;
+  if (troubled > full / 2) uplinkDropped_ += newFull;
+}
+
 IdleGate::Step IdleGate::next(int64_t nowMs, bool receivers) {
   if (receivers) {
     if (!idle_) return Step::Send;
