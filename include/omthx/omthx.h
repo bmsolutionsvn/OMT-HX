@@ -172,7 +172,8 @@ class OMTHX_API Sender {
   // planar: all samples of channel 0, then all of channel 1, and so on.
   void sendAudio(std::span<const float> planar, int sampleRate, int channels, int64_t timestamp);
   void requestKeyframe();  // the next frame is coded as a keyframe (at most one per 200 ms)
-  // True while a receiver is connected (any connection counts, a probe's included); cached, refreshed at most
+  // True while a video receiver is connected (full or preview, a probe's included; an audio-only connection does
+  // not count, and video is not coded for it); cached, refreshed at most
   // every 100 ms. Safe from any thread.
   bool hasReceivers();
   Tally tally();

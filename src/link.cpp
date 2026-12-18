@@ -170,8 +170,13 @@ struct Sender::Impl {
     if (previewRunning == on) return;
     omt_send_setpreview(tx, on);
     previewRunning = on;
-    if (!on) appKeyframe = true;  // preview receivers now need a keyframe on the full stream
+    if (!on && previewReceivers > 0) appKeyframe = true;  // they now take the full stream and need its keyframe
   }
+  // A count-based join (older receivers say nothing) waits this long, and is dropped when an explicit join comes:
+  // a new receiver both raises the count and asks, and serving both would cost two keyframes 100 ms apart.
+  static constexpr int64_t kCountJoinDelayMs = 150;
+  int64_t countJoinDueMs = -1;
+  int64_t lastExplicitJoinMs = -1'000'000;
   VideoFormat previewSource;  // the format it was opened for
   RetryGate previewRefused;  // preview receivers get the full stream instead, until the path is retried after a delay
   KeyframePolicy previewPolicy;
@@ -235,6 +240,7 @@ struct Sender::Impl {
   void sendFull(OMTMediaFrame& f) {  // libomt encodes VMX itself
     lastFrameCoded = false;
     askedForKeyframe();  // VMX frames are all keyframes: this only reads the receivers' echoes
+    readCongestion(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());  // stats
     noteSent(f.Timestamp);  // before omt_send, which codes VMX
     omt_send(tx, &f);
     std::lock_guard lock(statsMutex);
@@ -367,10 +373,18 @@ void Sender::Impl::sendPicture(const VideoFormat& fmt, int64_t timestamp, Clock:
     lastFrameCoded = false;
   }
   Requests asked = askedForKeyframe();
-  if (joined.exchange(false)) asked.full.join = asked.preview.join = true;
+  const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+  if (asked.full.join || asked.preview.join) {
+    lastExplicitJoinMs = nowMs;
+    countJoinDueMs = -1;
+  }
+  if (joined.exchange(false) && nowMs - lastExplicitJoinMs > kCountJoinDelayMs) countJoinDueMs = nowMs + kCountJoinDelayMs;
+  if (countJoinDueMs >= 0 && nowMs >= countJoinDueMs) {
+    asked.full.join = asked.preview.join = true;
+    countJoinDueMs = -1;
+  }
   const bool urgent = appKeyframe.exchange(false);
   noteSent(timestamp, t0);  // t0: when sendVideo* was called, before the pack
-  const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
   readCongestion(nowMs);
   if (!encoder) {  // preview receivers only (openEncoder): the full stream would go to nobody
     sendPreview(fmt, timestamp, nowMs, asked.preview, urgent, gpu, fullRange);
