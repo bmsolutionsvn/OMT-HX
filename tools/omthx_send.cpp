@@ -19,6 +19,7 @@
 
 #include "omthx/omthx.h"
 #include "pattern.h"
+#include "pacing.h"
 #include "tick.h"
 
 using namespace omthx;
@@ -120,7 +121,7 @@ int main(int argc, char** argv) {
       usage();
     }
   }
-  if (f.fpsN <= 0) usage();
+  if (f.fpsN <= 0 || seconds < 0) usage();
 #ifndef _WIN32
   if (gpu) usage();
 #endif
@@ -168,12 +169,21 @@ int main(int argc, char** argv) {
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() /
         100;  // wall clock in OMT units, so omthx-recv on this PC can measure delay
     const auto t0 = Clock::now();
-    auto report = t0 + std::chrono::seconds(1);
+    auto lastReport = t0;
     SenderStats last;
-    const int64_t total = static_cast<int64_t>(seconds) * f.fpsN / f.fpsD;
-    for (int64_t i = 0; seconds == 0 || i < total; ++i) {
-      const int64_t ts = epoch + i * 10'000'000LL * f.fpsD / f.fpsN;
-      const size_t pic = tick && tick::flashFrame(i, f.fpsN, f.fpsD) ? 16 : static_cast<size_t>(i % 16);
+    pacing::Slots slots(f.fpsN, seconds);
+    pacing::TickStart txTick;
+    int64_t lastPaceSkipped = 0;
+    for (;;) {
+      std::this_thread::sleep_until(t0 + std::chrono::nanoseconds(slots.nextDeadlineNs()));
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
+      const auto slot = slots.advance(elapsed);
+      if (slot.action == pacing::Action::End) break;
+      if (slot.action == pacing::Action::Wait) continue;
+      const auto i = slot.index;
+      const int64_t ts = epoch + i * 10'000'000LL / f.fpsN;
+      const int64_t first = i * tick::kRate / f.fpsN;
+      const size_t pic = tick && txTick.update(i, f.fpsN, first) ? 16 : static_cast<size_t>(i % 16);
 #ifdef _WIN32
       if (gpu) {
         sender.sendVideoD3D11(f, textures[pic].Get(), ts);
@@ -184,32 +194,37 @@ int main(int argc, char** argv) {
       } else {
         sender.sendVideo(f, loop[pic], false, ts);
       }
-      if (tone || tick) {  // one block per frame, sized so the sample count never drifts from the frame count
-        const int64_t first = i * 48000 * f.fpsD / f.fpsN;
-        const int64_t samples = (i + 1) * 48000 * f.fpsD / f.fpsN - first;
+      if (tone || tick) {  // the same slot and timestamp for both; skipped slots advance the audio sample index too
+        const int64_t samples = (i + 1) * tick::kRate / f.fpsN - first;
         const size_t n = samples > 0 ? static_cast<size_t>(samples) : 1;
         block.resize(2 * n);
         for (size_t k = 0; k < n; ++k) {
           const int64_t at = first + static_cast<int64_t>(k);
+          const auto tickOffset = txTick.offset(at);
           block[k] = block[n + k] =
-              tick ? tick::beepSample(at)
-                   : 0.1f * static_cast<float>(std::sin(2 * 3.141592653589793 * 1000 * static_cast<double>(at) / 48000));
+              tick ? (tickOffset < tick::kBeepSamples ? tick::beepSample(tickOffset) : 0.0f)
+                   : 0.1f * static_cast<float>(std::sin(2 * 3.141592653589793 * 1000 * static_cast<double>(at) / tick::kRate));
         }
-        sender.sendAudio(block, 48000, 2, ts);
+        sender.sendAudio(block, tick::kRate, 2, ts);
       }
-      std::this_thread::sleep_until(t0 + std::chrono::nanoseconds((i + 1) * 1'000'000'000LL * f.fpsD / f.fpsN));
-      if (Clock::now() >= report) {
-        report += std::chrono::seconds(1);
+      const auto now = Clock::now();
+      if (now - lastReport >= std::chrono::seconds(1)) {
+        const double reportSeconds = std::chrono::duration<double>(now - lastReport).count();
+        lastReport = now;
         const SenderStats s = sender.stats();
         const Tally t = sender.tally();
         char rtt[32] = "-";  // no receiver has replied (yet)
         if (s.connections > 0 && s.roundTripMs >= 0) std::snprintf(rtt, sizeof(rtt), "%.1f ms", s.roundTripMs);
         std::printf("%-11s %3llu fps  %7.2f Mbps  encode %5.2f ms  keyframes %llu  dropped %llu  connections %d  "
-                    "round trip %s  bitrate %d%%  tally %s%s\n",
-                    s.encoder.c_str(), static_cast<unsigned long long>(s.framesSent - last.framesSent),
-                    (s.bytesSent >= last.bytesSent ? s.bytesSent - last.bytesSent : s.bytesSent) * 8 / 1e6, s.lastEncodeMs,  // the count restarts with a new connection
-                    static_cast<unsigned long long>(s.keyframes), static_cast<unsigned long long>(s.framesDropped),
-                    s.connections, rtt, s.bitratePercent, t.program ? "PGM " : "", t.preview ? "PVW" : "");
+                    "round trip %s  bitrate %d%%  tally %s%s  source skipped %lld (total %lld)\n",
+                    s.encoder.c_str(), static_cast<unsigned long long>(std::llround(
+                        (s.framesSent >= last.framesSent ? s.framesSent - last.framesSent : s.framesSent) / reportSeconds)),
+                    (s.bytesSent >= last.bytesSent ? s.bytesSent - last.bytesSent : s.bytesSent) * 8 / 1e6 / reportSeconds,
+                    s.lastEncodeMs, static_cast<unsigned long long>(s.keyframes),
+                    static_cast<unsigned long long>(s.framesDropped), s.connections, rtt, s.bitratePercent,
+                    t.program ? "PGM " : "", t.preview ? "PVW" : "",
+                    static_cast<long long>(slots.skipped() - lastPaceSkipped), static_cast<long long>(slots.skipped()));
+        lastPaceSkipped = slots.skipped();
         if (s.lastFallback != last.lastFallback) std::printf("fallback: %s\n",s.lastFallback.c_str());
         last = s;
         if (s.connections > 0) {
@@ -222,6 +237,8 @@ int main(int argc, char** argv) {
         if (untilWatched > 0 && (watched >= untilWatched || gone >= 3)) break;
       }
     }
+    std::printf("source pacing: attempted %lld, skipped %lld (not transport drops)\n",
+                static_cast<long long>(slots.attempted()), static_cast<long long>(slots.skipped()));
 #ifdef _WIN32
     timeEndPeriod(1);
 #endif

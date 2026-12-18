@@ -632,6 +632,8 @@ bool Readback::pending() const {
   return false;
 }
 
+void Readback::clear() { if (pending()) d_ = std::make_unique<Impl>(); }
+
 void Readback::nap() { d_->nap(); }
 
 }  // namespace omthx
@@ -666,6 +668,7 @@ void Readback::push(const AVFrame*, const VideoFormat&, int64_t, bool, std::chro
 }
 bool Readback::take(bool, Nv12&, std::vector<uint8_t>&, Picture&) { return false; }
 void Readback::nap() {}
+void Readback::clear() {}
 bool Readback::pending() const { return false; }
 }  // namespace omthx
 

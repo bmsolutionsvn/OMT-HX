@@ -415,6 +415,7 @@ class Readback {
             std::chrono::steady_clock::time_point started);
   bool take(bool wait, Nv12& nv12, std::vector<uint8_t>& bgra, Picture& out);  // throws std::runtime_error
   bool pending() const;
+  void clear();  // discard copies still queued when the source session changes
   void nap();  // about 200 us, for a caller polling take
 
  private:

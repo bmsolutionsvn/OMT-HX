@@ -990,19 +990,28 @@ struct Receiver::Impl {
     ask();
   }
 
+  void restartStream() {
+    hx.restart();
+    readback.clear();
+    lookedBehind = false;
+    waiting = true;
+  }
+
   // Hx: true when this access unit can be used. A lost coded frame breaks the picture until the next keyframe;
   // a frame the app skipped does not, as the encoder never saw it. Only the frame number tells them apart.
   // vmx: the frame has VMX alpha. VMX frames stand alone, so only the fill decides what is a keyframe.
   bool admit(const OMTMediaFrame* f, Codec codec, std::span<const uint8_t> au, bool vmx, uint64_t& seqOut) {
-    // The source came back with the other codec, or started or stopped sending VMX alpha.
-    if (!hx.sameStream(codec, vmx)) {
-      hx.restart();
-      waiting = true;
-    }
+    const bool same = hx.sameStream(codec, vmx);
     uint64_t seq = 0;
     const bool numbered = parseSeq(metadataOf(f), seq);
+    const bool sequenceGap = numbered && haveSeq && seq != lastSeq + 1;
+    // TCP preserves ordering within a source session. A backward jump (but not uint64 wrap)
+    // means a new numbering epoch even when the codec and alpha layout are unchanged.
+    // In particular, a frame-threaded decoder can still hold old pictures: pairing one with
+    // the new alpha queue would discard the new mask and strand recovery at every keyframe.
+    if (!same || (sequenceGap && seq < lastSeq)) restartStream();
     if (numbered) {
-      if (haveSeq && seq != lastSeq + 1) waiting = true;
+      if (sequenceGap) waiting = true;
       lastSeq = seq;
     } else if (haveLast && isGap(lastTimestamp, f->Timestamp, f->FrameRateN, f->FrameRateD)) {
       waiting = true;
@@ -1136,8 +1145,7 @@ bool Receiver::receiveOne(VideoFrame& out, int timeoutMs) {
   const bool small = isPreviewStream(metadataOf(f));
   if (small) fmt.alpha = false;
   if (small != d_->lastPreview) {  // the source started or stopped its preview stream: a new stream, a new size
-    d_->hx.restart();
-    d_->waiting = true;
+    d_->restartStream();
     d_->lastPreview = small;
   }
   const std::span<const uint8_t> data(static_cast<const uint8_t*>(f->CompressedData),

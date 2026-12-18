@@ -578,6 +578,43 @@ TEST_CASE("a source that comes back with the other codec is picked up by the sam
   CHECK(frame.format == f);
 }
 
+TEST_CASE("same-codec sender restart recovers new HEVC pixels and VMX alpha with frame threads") {
+  if (!hardware(Codec::Hevc)) return;
+  const VideoFormat f{640, 360, 60, 1, true};
+  auto sender = std::make_unique<Sender>("omthx-test-same-hevc-epoch", Mode::Hx, Quality::Medium, Codec::Hevc);
+  Receiver receiver(sender->address());
+  VideoFrame frame;
+  auto sendAndCheck = [&](Sender& source, int64_t epoch, uint8_t alpha) {
+    std::vector<uint8_t> picture(static_cast<size_t>(f.width) * f.height * 4);
+    for (size_t i = 0; i < picture.size(); i += 4) {
+      picture[i] = 30;
+      picture[i + 1] = 55;
+      picture[i + 2] = 75;
+      picture[i + 3] = alpha;
+    }
+    int good = 0;
+    const auto deadline = Clock::now() + std::chrono::seconds(10);
+    auto next = Clock::now();
+    for (int i = 0; good < 12 && Clock::now() < deadline; ++i) {
+      source.sendVideo(f, picture, true, epoch + i * kFrame);
+      if (receiver.receiveVideo(frame, 10) && frame.timestamp >= epoch) {
+        REQUIRE(frame.format == f);
+        REQUIRE(frame.bgra.size() == picture.size());
+        CHECK(std::abs(static_cast<int>(frame.bgra[picture.size() / 2 + 3]) - alpha) <= 8);
+        ++good;
+      }
+      next += std::chrono::microseconds(16'667);
+      std::this_thread::sleep_until(next);
+    }
+    CHECK(good == 12);
+  };
+  sendAndCheck(*sender, 1'000'000, 50);
+  sender.reset();
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  sender = std::make_unique<Sender>("omthx-test-same-hevc-epoch", Mode::Hx, Quality::Medium, Codec::Hevc);
+  sendAndCheck(*sender, 200'000'000, 190);
+}
+
 TEST_CASE("probe reads a plain OMT source's full size from its preview") {
   const VideoFormat f{1280, 720, 50, 1, true};
   Sender sender("omthx-test-probe-full", Mode::Full, Quality::Medium);
