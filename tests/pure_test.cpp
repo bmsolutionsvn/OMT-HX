@@ -305,6 +305,38 @@ TEST_CASE("KeyframePolicy: a join or the app gets a keyframe within 200 ms durin
   CHECK(p.next(5400, dropped, false, true));          // the app asked: 200 ms
 }
 
+TEST_CASE("KeyframePolicy: a join is served on the next frame, even right after a keyframe") {
+  KeyframePolicy p;
+  CHECK(p.next(0, 0, false));
+  CHECK(p.next(16, 0, false, false, true));
+}
+
+TEST_CASE("KeyframePolicy: only one join is served per 100 ms; repeats are loss") {
+  KeyframePolicy p;
+  CHECK(p.next(0, 0, false));
+  CHECK(p.next(16, 0, false, false, true));
+  CHECK_FALSE(p.next(50, 0, false, false, true));
+  CHECK_FALSE(p.next(100, 0, false));
+  CHECK(p.next(116, 0, false));       // 100 ms since the last join keyframe
+  CHECK_FALSE(p.next(132, 0, true));
+  CHECK(p.next(316, 0, true));        // loss waits 200 ms from the join keyframe
+}
+
+TEST_CASE("KeyframePolicy: a join leaves the back-off gap as it was") {
+  KeyframePolicy p;
+  CHECK(p.next(0, 0, false));
+  uint64_t dropped = 0;
+  int64_t last = 0;
+  for (int64_t t = 10; t <= 3000; t += 10) {
+    if (p.next(t, ++dropped, false)) last = t;
+  }
+  REQUIRE(last == 3000);  // the gap is now 2 s
+  CHECK(p.next(3100, dropped, false, false, true));
+  CHECK_FALSE(p.next(3110, ++dropped, false));
+  CHECK_FALSE(p.next(5099, dropped, false));
+  CHECK(p.next(5100, dropped, false));
+}
+
 TEST_CASE("RetryGate: a new gate is open, and one failure closes it for 30 s") {
   RetryGate g;
   CHECK_FALSE(g.closed(0));

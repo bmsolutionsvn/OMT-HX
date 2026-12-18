@@ -68,24 +68,27 @@ std::string_view parseEncoder(std::string_view metadata);  // empty when the sou
 // a gap has passed since the last. The gap starts at 200 ms and doubles with each keyframe trouble forces, up to
 // 2 s: every keyframe is a quality dip for every receiver, and one slow link keeps causing trouble. The first
 // trouble after 2 s without any (the longest gap, so the link has had time to recover) starts again at 200 ms.
-// urgent (a receiver joined, or the app asked) is served 200 ms after the last keyframe whatever the gap, and
-// leaves the gap as it was.
+// An urgent request waits until 200 ms after the last keyframe. A join is served at once, but joins within
+// 100 ms of a join keyframe share the next one at the end of that window. Neither changes the trouble gap.
 class KeyframePolicy {
  public:
   // A backstop only: receivers ask for a keyframe when they join or lose a frame. Each periodic keyframe is a
   // bitrate spike or a quality dip on a two-frame rate buffer, so they are rare.
   static constexpr int64_t kPeriodicMs = 10'000;
+  static constexpr int64_t kJoinCoalesceMs = 100;
   static constexpr int64_t kMinGapMs = 200;
   static constexpr int64_t kMaxGapMs = 2'000;
   static constexpr int64_t kQuietMs = kMaxGapMs;
-  bool next(int64_t nowMs, uint64_t dropped, bool requested, bool urgent = false);
+  bool next(int64_t nowMs, uint64_t dropped, bool requested, bool urgent = false, bool join = false);
 
  private:
   bool first_ = true;
   bool pending_ = false;  // trouble not yet served
   bool urgent_ = false;
+  bool joinPending_ = false;
   uint64_t dropped_ = 0;
   int64_t lastKeyMs_ = 0;
+  int64_t lastJoinKeyMs_ = -kJoinCoalesceMs;
   int64_t troubleMs_ = 0;  // the last trouble
   int64_t gapMs_ = kMinGapMs;
 };

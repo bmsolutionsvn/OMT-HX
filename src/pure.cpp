@@ -143,7 +143,7 @@ std::string_view parseEncoder(std::string_view m) {
   return m.substr(start, end - start);
 }
 
-bool KeyframePolicy::next(int64_t nowMs, uint64_t dropped, bool requested, bool urgent) {
+bool KeyframePolicy::next(int64_t nowMs, uint64_t dropped, bool requested, bool urgent, bool join) {
   if (dropped > dropped_ || requested) {
     if (nowMs - troubleMs_ >= kQuietMs) gapMs_ = kMinGapMs;  // the first trouble after a quiet spell
     troubleMs_ = nowMs;
@@ -151,11 +151,19 @@ bool KeyframePolicy::next(int64_t nowMs, uint64_t dropped, bool requested, bool 
   }
   dropped_ = dropped;
   urgent_ = urgent_ || urgent;
+  joinPending_ = joinPending_ || join;
+  const bool serveJoin = joinPending_ && nowMs - lastJoinKeyMs_ >= kJoinCoalesceMs;
   const int64_t since = nowMs - lastKeyMs_;
-  const bool key = first_ || since >= kPeriodicMs || (urgent_ && since >= kMinGapMs) || (pending_ && since >= gapMs_);
+  const bool key = first_ || serveJoin || since >= kPeriodicMs || (urgent_ && since >= kMinGapMs) ||
+                   (pending_ && since >= gapMs_);
   if (key) {
-    // Trouble forced this one: should more come, the next waits twice as long.
-    if (pending_ && !urgent_ && !first_) gapMs_ = std::min(2 * gapMs_, kMaxGapMs);
+    joinPending_ = false;  // any keyframe serves a waiting join
+    if (serveJoin) {
+      lastJoinKeyMs_ = nowMs;
+    } else if (pending_ && !urgent_ && !first_) {
+      // Trouble forced this one: should more come, the next waits twice as long.
+      gapMs_ = std::min(2 * gapMs_, kMaxGapMs);
+    }
     first_ = false;
     pending_ = false;
     urgent_ = false;
